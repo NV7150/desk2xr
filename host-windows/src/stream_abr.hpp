@@ -338,4 +338,47 @@ private:
     bool m_deepIdle = false;
 };
 
+// Absorbs minor 1-12px WGC frame-bound oscillations on App Windows (incl. 200%-DPI DWM border jitter)
+// so HW encoders do not reinit repeatedly.
+class WindowMinorResizeDebouncer {
+public:
+    static constexpr int kMinorDeltaPx = 12;
+    static constexpr int64_t kMinorDebounceMs = 800;
+
+    void reset() {
+        m_pendingW = 0;
+        m_pendingH = 0;
+        m_pendingSinceMs = 0;
+    }
+
+    bool should_reinit(uint32_t curW, uint32_t curH, uint32_t newW, uint32_t newH, int64_t nowMs) {
+        if (newW == curW && newH == curH) {
+            reset();
+            return false;
+        }
+        const int dw = std::abs(static_cast<int>(newW) - static_cast<int>(curW));
+        const int dh = std::abs(static_cast<int>(newH) - static_cast<int>(curH));
+        if (dw > kMinorDeltaPx || dh > kMinorDeltaPx) {
+            reset();
+            return true;
+        }
+        if (m_pendingW == newW && m_pendingH == newH) {
+            if ((nowMs - m_pendingSinceMs) >= kMinorDebounceMs) {
+                reset();
+                return true;
+            }
+            return false;
+        }
+        m_pendingW = newW;
+        m_pendingH = newH;
+        m_pendingSinceMs = nowMs;
+        return false;
+    }
+
+private:
+    uint32_t m_pendingW = 0;
+    uint32_t m_pendingH = 0;
+    int64_t m_pendingSinceMs = 0;
+};
+
 } // namespace desk2xr

@@ -28,7 +28,8 @@ function Get-HostState {
     $svc = Get-Service -Name "Desk2XRHostService" -ErrorAction SilentlyContinue
     $procs = @(Get-Process -Name "desk2xr-host" -ErrorAction SilentlyContinue)
     $svcProcs = @($procs | Where-Object { $_.SessionId -eq 0 })
-    $userProcs = @($procs | Where-Object { $_.SessionId -ne 0 })
+    $session1All = @($procs | Where-Object { $_.SessionId -ne 0 })
+    $interactiveUserProcs = @($session1All | Where-Object { -not [string]::IsNullOrEmpty($_.Path) })
     $listening = $false
     try {
         $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
@@ -38,12 +39,12 @@ function Get-HostState {
         if ($netstat) { $listening = $true }
     }
     [PSCustomObject]@{
-        ServiceStatus     = if ($svc) { $svc.Status.ToString() } else { "NotInstalled" }
+        ServiceStatus      = if ($svc) { $svc.Status.ToString() } else { "NotInstalled" }
         Session0ServicePid = if ($svcProcs.Count -gt 0) { ($svcProcs.Id -join ",") } else { "None" }
-        UserSessionPids   = if ($userProcs.Count -gt 0) { ($userProcs.Id -join ",") } else { "None" }
-        UserSessionPaths  = if ($userProcs.Count -gt 0) { ($userProcs | ForEach-Object { if ($_.Path) { $_.Path } else { "(unknown)" } }) -join "; " } else { "None" }
-        PortListening     = $listening
-        HasUserHost       = ($userProcs.Count -gt 0)
+        UserSessionPids    = if ($session1All.Count -gt 0) { ($session1All.Id -join ",") } else { "None" }
+        UserSessionPaths   = if ($session1All.Count -gt 0) { ($session1All | ForEach-Object { if ($_.Path) { $_.Path } else { "(unknown)" } }) -join "; " } else { "None" }
+        PortListening      = $listening
+        HasUserHost        = ($interactiveUserProcs.Count -gt 0)
     }
 }
 

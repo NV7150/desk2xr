@@ -11,6 +11,7 @@
 #include "cursor_vis_win.hpp"
 #include "blackout_cursor_win.hpp"
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Metadata.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
@@ -235,6 +236,129 @@ private:
     DXGI_FORMAT m_fmt = DXGI_FORMAT_UNKNOWN;
 };
 
+// Lightweight GPU-to-staging 64-bit FNV-1a change detector for small cropped shell surfaces (e.g. systray dock).
+class GpuTextureChangeDetector {
+public:
+    void reset() {
+        m_staging = nullptr;
+        m_w = 0;
+        m_h = 0;
+        m_fmt = DXGI_FORMAT_UNKNOWN;
+        m_prevW = 0;
+        m_prevH = 0;
+        m_prevSrcX = 0;
+        m_prevSrcY = 0;
+        m_hash = 0;
+        m_valid = false;
+    }
+
+    bool has_changed(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, uint32_t w, uint32_t h) {
+        return has_changed_region(dev, ctx, tex, w, h, 0u, 0u, w, h, 0u);
+    }
+
+    bool has_changed_region(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex,
+                            uint32_t texW, uint32_t texH,
+                            uint32_t srcX, uint32_t srcY, uint32_t boxW, uint32_t boxH,
+                            size_t maxPixels = 1024u * 1024u) {
+        if (!dev || !ctx || !tex || texW == 0 || texH == 0 || boxW == 0 || boxH == 0 ||
+            srcX >= texW || srcY >= texH || boxW > (texW - srcX) || boxH > (texH - srcY)) {
+            m_valid = false;
+            return true;
+        }
+        if (maxPixels > 0 && static_cast<uint64_t>(boxW) * static_cast<uint64_t>(boxH) > maxPixels) {
+            m_valid = false;
+            return true;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        tex->GetDesc(&desc);
+        if (desc.SampleDesc.Count != 1 || desc.Width != texW || desc.Height != texH) {
+            m_valid = false;
+            return true;
+        }
+        if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+            desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
+            desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+            desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+            m_valid = false;
+            return true;
+        }
+        if (!m_staging || m_w != boxW || m_h != boxH || m_fmt != desc.Format) {
+            m_staging = nullptr;
+            m_w = 0;
+            m_h = 0;
+            m_fmt = DXGI_FORMAT_UNKNOWN;
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width = boxW;
+            sd.Height = boxH;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            sd.Format = desc.Format;
+            sd.SampleDesc.Count = 1;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.BindFlags = 0;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev->CreateTexture2D(&sd, nullptr, m_staging.put()))) {
+                m_valid = false;
+                return true;
+            }
+            m_w = boxW;
+            m_h = boxH;
+            m_fmt = desc.Format;
+            m_valid = false;
+        }
+
+        D3D11_BOX box{ srcX, srcY, 0u, srcX + boxW, srcY + boxH, 1u };
+        ctx->CopySubresourceRegion(m_staging.get(), 0, 0, 0, 0, tex, 0, &box);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(m_staging.get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+            m_valid = false;
+            return true;
+        }
+
+        const size_t rowBytes = static_cast<size_t>(boxW) * 4u;
+        const size_t qwords = rowBytes / 8u;
+        const size_t rem = rowBytes & 7u;
+        uint64_t hVal = 14695981039346656037ULL;
+        const uint8_t* base = static_cast<const uint8_t*>(mapped.pData);
+        for (uint32_t y = 0; y < boxH; ++y) {
+            const uint8_t* row = base + static_cast<size_t>(y) * mapped.RowPitch;
+            const uint64_t* qw = reinterpret_cast<const uint64_t*>(row);
+            for (size_t i = 0; i < qwords; ++i) {
+                hVal ^= qw[i];
+                hVal *= 1099511628211ULL;
+            }
+            const uint8_t* tail = row + qwords * 8u;
+            for (size_t i = 0; i < rem; ++i) {
+                hVal ^= static_cast<uint64_t>(tail[i]);
+                hVal *= 1099511628211ULL;
+            }
+        }
+        ctx->Unmap(m_staging.get(), 0);
+
+        const bool changed = (!m_valid || hVal != m_hash || m_prevW != boxW || m_prevH != boxH ||
+                              m_prevSrcX != srcX || m_prevSrcY != srcY);
+        m_valid = true;
+        m_hash = hVal;
+        m_prevW = boxW;
+        m_prevH = boxH;
+        m_prevSrcX = srcX;
+        m_prevSrcY = srcY;
+        return changed;
+    }
+
+private:
+    winrt::com_ptr<ID3D11Texture2D> m_staging;
+    uint32_t m_w = 0;
+    uint32_t m_h = 0;
+    DXGI_FORMAT m_fmt = DXGI_FORMAT_UNKNOWN;
+    uint32_t m_prevW = 0;
+    uint32_t m_prevH = 0;
+    uint32_t m_prevSrcX = 0;
+    uint32_t m_prevSrcY = 0;
+    uint64_t m_hash = 0;
+    bool m_valid = false;
+};
+
 class WgcCapture {
 public:
     ~WgcCapture() { stop(); }
@@ -283,9 +407,114 @@ public:
         }
         m_cursorComp.reset();
         m_item = nullptr;
-        m_latestTex = nullptr;
+        for (int i = 0; i < 2; ++i) {
+            m_slotTex[i] = nullptr;
+            m_slotW[i] = 0u;
+            m_slotH[i] = 0u;
+        }
+        m_latestSlot = 0;
+        m_borrowedSlot = -1;
+        m_minUpdateIntervalMs = 1u;
         if (m_d3d.context) m_d3d.context->Flush();
         m_cv.notify_all();
+    }
+
+    struct ScopedBorrowedFrame {
+        WgcCapture* cap = nullptr;
+        ID3D11Texture2D* tex = nullptr;
+        uint32_t w = 0u;
+        uint32_t h = 0u;
+        uint64_t seq = 0u;
+
+        ScopedBorrowedFrame() = default;
+        ScopedBorrowedFrame(const ScopedBorrowedFrame&) = delete;
+        ScopedBorrowedFrame& operator=(const ScopedBorrowedFrame&) = delete;
+        ~ScopedBorrowedFrame() { reset(); }
+
+        void reset() {
+            if (cap && tex) {
+                cap->release_borrowed_frame();
+            }
+            cap = nullptr;
+            tex = nullptr;
+            w = 0u;
+            h = 0u;
+            seq = 0u;
+        }
+    };
+
+    bool borrow_latest_frame(ScopedBorrowedFrame& out) {
+        out.reset();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ID3D11Texture2D* tex = m_slotTex[m_latestSlot].get();
+        const uint32_t w = m_slotW[m_latestSlot];
+        const uint32_t h = m_slotH[m_latestSlot];
+        if (!tex || w == 0u || h == 0u) return false;
+        m_borrowedSlot = m_latestSlot;
+        out.cap = this;
+        out.tex = tex;
+        out.w = w;
+        out.h = h;
+        out.seq = m_seq;
+        return true;
+    }
+
+    void release_borrowed_frame() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_borrowedSlot = -1;
+    }
+
+    bool set_min_update_interval_ms(uint32_t intervalMs) {
+        const uint32_t clamped = std::clamp<uint32_t>(intervalMs, 1u, 500u);
+        winrt::Windows::Graphics::Capture::GraphicsCaptureSession sessionCopy{ nullptr };
+        bool stopped = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_minUpdateIntervalMs == clamped) return true;
+            m_minUpdateIntervalMs = clamped;
+            sessionCopy = m_session;
+            stopped = m_stopped;
+        }
+        if (!sessionCopy || stopped || !is_min_update_interval_supported()) {
+            return false;
+        }
+        try {
+            sessionCopy.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{
+                static_cast<int64_t>(clamped) * 10000LL
+            });
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    uint32_t current_min_update_interval_ms() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_minUpdateIntervalMs;
+    }
+
+    bool has_region_changed(ID3D11Device* dev, ID3D11DeviceContext* ctx,
+                            GpuTextureChangeDetector& det,
+                            int relLeft, int relTop, int relRight, int relBottom,
+                            uint64_t& outSeq) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ID3D11Texture2D* latestTex = m_slotTex[m_latestSlot].get();
+        const uint32_t latestW = m_slotW[m_latestSlot];
+        const uint32_t latestH = m_slotH[m_latestSlot];
+        if (!latestTex || latestW == 0 || latestH == 0) {
+            outSeq = 0;
+            return false;
+        }
+        outSeq = m_seq;
+        const int x0 = std::max(0, relLeft);
+        const int y0 = std::max(0, relTop);
+        const int x1 = std::min<int>(static_cast<int>(latestW), relRight);
+        const int y1 = std::min<int>(static_cast<int>(latestH), relBottom);
+        if (x1 <= x0 || y1 <= y0) return false;
+        return det.has_changed_region(
+            dev, ctx, latestTex, latestW, latestH,
+            static_cast<uint32_t>(x0), static_cast<uint32_t>(y0),
+            static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0));
     }
 
     bool wait_first_frame(uint32_t timeoutMs) {
@@ -306,6 +535,15 @@ public:
         std::unique_lock<std::mutex> lock(m_mutex);
         return m_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]() {
             return m_seq != lastSeq || m_wakeSeq != lastWakeSeq || m_stopped || m_closed;
+        });
+    }
+
+    // Waits strictly for wake(), stop(), close(), or timeout — ignoring an already-pending frame seq
+    // so rate-limited streams sleep cleanly instead of busy-spinning on NtUserGetCursorInfo.
+    bool wait_for_wake_only(uint64_t lastWakeSeq, uint32_t timeoutMs) {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return m_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]() {
+            return m_wakeSeq != lastWakeSeq || m_stopped || m_closed;
         });
     }
 
@@ -333,12 +571,15 @@ public:
                            bool allowCursorComposite = true) {
         if (outUsedDirect) *outUsedDirect = false;
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_latestTex || m_width == 0 || m_height == 0) return false;
+        ID3D11Texture2D* latestTex = m_slotTex[m_latestSlot].get();
+        const uint32_t latestW = m_slotW[m_latestSlot];
+        const uint32_t latestH = m_slotH[m_latestSlot];
+        if (!latestTex || latestW == 0 || latestH == 0) return false;
 
         D3D11_TEXTURE2D_DESC latestDesc{};
-        m_latestTex->GetDesc(&latestDesc);
+        latestTex->GetDesc(&latestDesc);
         ID3D11Texture2D* targetTex = nullptr;
-        if (directDstTex && m_width == directW && m_height == directH &&
+        if (directDstTex && latestW == directW && latestH == directH &&
             latestDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
             targetTex = directDstTex;
             if (outUsedDirect) *outUsedDirect = true;
@@ -348,12 +589,12 @@ public:
             if (dstTex) {
                 D3D11_TEXTURE2D_DESC dstDesc{};
                 dstTex->GetDesc(&dstDesc);
-                if (dstDesc.Width == m_width && dstDesc.Height == m_height &&
+                if (dstDesc.Width == latestW && dstDesc.Height == latestH &&
                     dstDesc.Format == latestDesc.Format &&
                     (dstDesc.BindFlags & kReqBind) == kReqBind) {
                     needAlloc = false;
-                    m_dstW = m_width;
-                    m_dstH = m_height;
+                    m_dstW = latestW;
+                    m_dstH = latestH;
                 }
             }
             if (needAlloc) {
@@ -364,14 +605,14 @@ public:
                 desc.CPUAccessFlags = 0;
                 dstTex = nullptr;
                 if (FAILED(device->CreateTexture2D(&desc, nullptr, dstTex.put()))) return false;
-                m_dstW = m_width;
-                m_dstH = m_height;
+                m_dstW = latestW;
+                m_dstH = latestH;
             }
             targetTex = dstTex.get();
         }
-        ctx->CopyResource(targetTex, m_latestTex.get());
-        outW = m_width;
-        outH = m_height;
+        ctx->CopyResource(targetTex, latestTex);
+        outW = latestW;
+        outH = latestH;
         outSeq = m_seq;
 
         // Always composite the live OS cursor on the GPU at full stream frame rate (72/60 fps) instead of
@@ -448,7 +689,13 @@ private:
                 m_height = 0;
                 m_dstW = 0;
                 m_dstH = 0;
-                m_latestTex = nullptr;
+                for (int i = 0; i < 2; ++i) {
+                    m_slotTex[i] = nullptr;
+                    m_slotW[i] = 0u;
+                    m_slotH[i] = 0u;
+                }
+                m_latestSlot = 0;
+                m_borrowedSlot = -1;
             }
             m_d3d = d3d;
             m_item = item;
@@ -479,8 +726,15 @@ private:
             }
             // Windows 11 24H2+ defaults MinUpdateInterval to ~16.67ms (60Hz), which skips every
             // odd VSync on 72Hz virtual displays and halves capture to 36.0 fps. Request 1ms
-            // (10,000 100ns ticks) when supported so WGC delivers every native VSync frame.
-            try { m_session.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{ 10000 }); } catch (...) {}
+            // (10,000 100ns ticks) when supported so WGC delivers every native VSync frame,
+            // and allow dynamic throttling for idle/BG streams via set_min_update_interval_ms().
+            if (is_min_update_interval_supported()) {
+                try {
+                    m_session.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{
+                        static_cast<int64_t>(m_minUpdateIntervalMs) * 10000LL
+                    });
+                } catch (...) {}
+            }
             m_session.StartCapture();
             return true;
         } catch (...) {
@@ -508,7 +762,8 @@ private:
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_stopped) return;
 
-            if (!m_latestTex || m_width != cw || m_height != ch) {
+            const int writeSlot = (m_borrowedSlot >= 0) ? (1 - m_borrowedSlot) : m_latestSlot;
+            if (!m_slotTex[writeSlot] || m_slotW[writeSlot] != cw || m_slotH[writeSlot] != ch) {
                 D3D11_TEXTURE2D_DESC desc{};
                 frameTex->GetDesc(&desc);
                 desc.Width = cw;
@@ -521,14 +776,17 @@ private:
                 desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
                 desc.CPUAccessFlags = 0;
                 desc.MiscFlags = 0;
-                m_latestTex = nullptr;
-                if (FAILED(m_d3d.device->CreateTexture2D(&desc, nullptr, m_latestTex.put()))) return;
-                m_width = cw;
-                m_height = ch;
+                m_slotTex[writeSlot] = nullptr;
+                if (FAILED(m_d3d.device->CreateTexture2D(&desc, nullptr, m_slotTex[writeSlot].put()))) return;
+                m_slotW[writeSlot] = cw;
+                m_slotH[writeSlot] = ch;
             }
 
             D3D11_BOX box{ 0, 0, 0, cw, ch, 1 };
-            m_d3d.context->CopySubresourceRegion(m_latestTex.get(), 0, 0, 0, 0, frameTex.get(), 0, &box);
+            m_d3d.context->CopySubresourceRegion(m_slotTex[writeSlot].get(), 0, 0, 0, 0, frameTex.get(), 0, &box);
+            m_latestSlot = writeSlot;
+            m_width = cw;
+            m_height = ch;
             m_seq++;
             m_cv.notify_all();
 
@@ -559,15 +817,33 @@ private:
 
     std::mutex m_mutex;
     std::condition_variable m_cv;
-    winrt::com_ptr<ID3D11Texture2D> m_latestTex;
+    winrt::com_ptr<ID3D11Texture2D> m_slotTex[2];
+    uint32_t m_slotW[2] = { 0u, 0u };
+    uint32_t m_slotH[2] = { 0u, 0u };
+    int m_latestSlot = 0;
+    int m_borrowedSlot = -1;
     uint32_t m_width = 0;
     uint32_t m_height = 0;
     uint32_t m_poolW = 0;
     uint32_t m_poolH = 0;
     uint32_t m_dstW = 0;
     uint32_t m_dstH = 0;
+    static bool is_min_update_interval_supported() {
+        static bool s_supported = []() {
+            try {
+                return winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+                    L"Windows.Graphics.Capture.GraphicsCaptureSession",
+                    L"MinUpdateInterval");
+            } catch (...) {
+                return false;
+            }
+        }();
+        return s_supported;
+    }
+
     uint64_t m_seq = 0;
     uint64_t m_wakeSeq = 0;
+    uint32_t m_minUpdateIntervalMs = 1u;
     bool m_cursorCaptureEnabled = false;
     bool m_stopped = false;
     bool m_closed = false;

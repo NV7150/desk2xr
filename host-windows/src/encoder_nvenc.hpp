@@ -284,7 +284,9 @@ public:
             ID3D11Texture2D* srcForInput = bgraTex;
             uint32_t srcW = texW;
             uint32_t srcH = texH;
-            if (m_ostProc.is_initialized() && (texW != m_encW || texH != m_encH)) {
+            const int dw = std::abs(static_cast<int>(texW) - static_cast<int>(m_encW));
+            const int dh = std::abs(static_cast<int>(texH) - static_cast<int>(m_encH));
+            if (m_ostProc.is_initialized() && (dw > 12 || dh > 12)) {
                 if (ID3D11Texture2D* gpuOut = m_ostProc.render_to_rgb(bgraTex, texW, texH, m_encW, m_encH)) {
                     srcForInput = gpuOut;
                     srcW = m_encW;
@@ -292,7 +294,10 @@ public:
                 }
             }
 
-            if (m_use10BitSurface || srcW != m_encW || srcH != m_encH) {
+            const bool isOddEvenCrop =
+                (srcW >= m_encW && srcH >= m_encH &&
+                 (srcW - m_encW) <= 1u && (srcH - m_encH) <= 1u);
+            if (m_use10BitSurface || (!isOddEvenCrop && (srcW != m_encW || srcH != m_encH))) {
                 if (!convert_bgra_with_vp(srcForInput, srcW, srcH)) {
                     return false;
                 }

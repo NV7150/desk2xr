@@ -54,6 +54,8 @@ struct StreamGpuResources {
     winrt::com_ptr<ID3D11RenderTargetView> shellMaskedRtv;
     GpuThumbResources streamThumbRes;
     GpuNonBlackProbe nonBlackProbe;
+    GpuTextureChangeDetector systrayChangeDet;
+    GpuTextureChangeDetector popupChangeDet;
 
     void adopt_fresh_device(D3DContext&& fresh, VideoEncoder& enc) {
         enc.shutdown();
@@ -62,6 +64,8 @@ struct StreamGpuResources {
         shellMaskedTex = nullptr;
         streamThumbRes.reset();
         nonBlackProbe.reset();
+        systrayChangeDet.reset();
+        popupChangeDet.reset();
         d3d = std::move(fresh);
     }
 };

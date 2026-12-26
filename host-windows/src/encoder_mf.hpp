@@ -19,6 +19,7 @@
 #include "ost_shader_win.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -203,12 +204,12 @@ public:
         shutdown_mft();
         m_ostProc.shutdown();
         m_vpOutView = nullptr;
-        m_vpInView = nullptr;
+        for (auto& slot : m_vpInCache) {
+            slot = CachedVpInView{};
+        }
+        m_vpInCacheNext = 0;
         m_vp = nullptr;
         m_vpEnum = nullptr;
-        m_lastInTex = nullptr;
-        m_lastInW = 0;
-        m_lastInH = 0;
         if (m_context) m_context->Flush();
         m_videoCtx = nullptr;
         m_videoDev = nullptr;
@@ -449,7 +450,11 @@ private:
         uint32_t vpSrcW = texW;
         uint32_t vpSrcH = texH;
 
-        if (m_ostProc.is_initialized() && (texW != m_encW || texH != m_encH)) {
+        // Skip 3-pass Lanczos 3D shaders for 1px odd-to-even rounding and <=12px debounced border jitter;
+        // let Intel's fixed-function VideoProcessorBlt handle it directly (pixel-perfect 1:1 crop for 1px).
+        const int dw = std::abs(static_cast<int>(texW) - static_cast<int>(m_encW));
+        const int dh = std::abs(static_cast<int>(texH) - static_cast<int>(m_encH));
+        if (m_ostProc.is_initialized() && (dw > 12 || dh > 12)) {
             ID3D11Texture2D* interm = nullptr;
             if (m_gpuNv12Allowed && m_ostProc.render_to_nv12(
                     bgraTex, texW, texH, m_encW, m_encH, m_nv12Tex.get(), interm)) {
@@ -466,32 +471,49 @@ private:
             }
         }
 
-        if (vpSrcTex != m_lastInTex || vpSrcW != m_lastInW || vpSrcH != m_lastInH || !m_vpInView) {
-            m_vpInView = nullptr;
+        ID3D11VideoProcessorInputView* vpInView = nullptr;
+        for (auto& slot : m_vpInCache) {
+            if (slot.tex && (slot.w != vpSrcW || slot.h != vpSrcH)) {
+                slot = CachedVpInView{};
+            } else if (slot.tex == vpSrcTex && slot.w == vpSrcW && slot.h == vpSrcH && slot.view) {
+                vpInView = slot.view.get();
+                break;
+            }
+        }
+        if (!vpInView) {
+            winrt::com_ptr<ID3D11VideoProcessorInputView> newView;
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
             ivDesc.FourCC = 0;
             ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
             ivDesc.Texture2D.MipSlice = 0;
             ivDesc.Texture2D.ArraySlice = 0;
-            if (FAILED(m_videoDev->CreateVideoProcessorInputView(vpSrcTex, m_vpEnum.get(), &ivDesc, m_vpInView.put()))) {
-                m_lastInTex = nullptr;
-                m_lastInW = 0;
-                m_lastInH = 0;
+            if (FAILED(m_videoDev->CreateVideoProcessorInputView(vpSrcTex, m_vpEnum.get(), &ivDesc, newView.put()))) {
                 return false;
             }
-            m_lastInTex = vpSrcTex;
-            m_lastInW = vpSrcW;
-            m_lastInH = vpSrcH;
+            auto& dstSlot = m_vpInCache[m_vpInCacheNext];
+            dstSlot.tex = vpSrcTex;
+            dstSlot.w = vpSrcW;
+            dstSlot.h = vpSrcH;
+            dstSlot.view = std::move(newView);
+            vpInView = dstSlot.view.get();
+            m_vpInCacheNext = (m_vpInCacheNext + 1u) % m_vpInCache.size();
         }
 
-        RECT srcRect{ 0, 0, static_cast<LONG>(vpSrcW), static_cast<LONG>(vpSrcH) };
+        const bool oddEvenCrop =
+            (vpSrcW >= m_encW && vpSrcH >= m_encH &&
+             (vpSrcW - m_encW) <= 1u && (vpSrcH - m_encH) <= 1u);
+        RECT srcRect{
+            0, 0,
+            static_cast<LONG>(oddEvenCrop ? m_encW : vpSrcW),
+            static_cast<LONG>(oddEvenCrop ? m_encH : vpSrcH)
+        };
         RECT dstRect{ 0, 0, static_cast<LONG>(m_encW), static_cast<LONG>(m_encH) };
         m_videoCtx->VideoProcessorSetStreamSourceRect(m_vp.get(), 0, TRUE, &srcRect);
         m_videoCtx->VideoProcessorSetStreamDestRect(m_vp.get(), 0, TRUE, &dstRect);
 
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
-        stream.pInputSurface = m_vpInView.get();
+        stream.pInputSurface = vpInView;
         HRESULT hr = m_videoCtx->VideoProcessorBlt(m_vp.get(), m_vpOutView.get(), 0, 1, &stream);
         return SUCCEEDED(hr);
     }
@@ -1072,7 +1094,14 @@ private:
     winrt::com_ptr<ID3D11VideoProcessorEnumerator> m_vpEnum;
     winrt::com_ptr<ID3D11VideoProcessor> m_vp;
     winrt::com_ptr<ID3D11VideoProcessorOutputView> m_vpOutView;
-    winrt::com_ptr<ID3D11VideoProcessorInputView> m_vpInView;
+    struct CachedVpInView {
+        ID3D11Texture2D* tex = nullptr;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        winrt::com_ptr<ID3D11VideoProcessorInputView> view;
+    };
+    std::array<CachedVpInView, 2> m_vpInCache{};
+    size_t m_vpInCacheNext = 0;
     winrt::com_ptr<ID3D11Texture2D> m_nv12Tex;
     winrt::com_ptr<ID3D11Texture2D> m_stagingNv12;
 
@@ -1084,15 +1113,12 @@ private:
     winrt::com_ptr<IMFMediaBuffer> m_reusableOutBuf;
     DWORD m_reusableOutCap = 0;
 
-    ID3D11Texture2D* m_lastInTex = nullptr;
-
     LUID m_adapterLuid{};
     bool m_hasAdapterLuid = false;
     std::string m_encoderName;
 
     uint32_t m_srcW = 0, m_srcH = 0;
     uint32_t m_encW = 0, m_encH = 0;
-    uint32_t m_lastInW = 0, m_lastInH = 0;
     uint32_t m_fps = 60;
     uint32_t m_bitrate = 80000000;
     bool m_isHardware = false;

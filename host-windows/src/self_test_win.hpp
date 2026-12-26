@@ -32,6 +32,7 @@
 #include "clipboard_win.hpp"
 #include "notification_watch_win.hpp"
 #include "window_tools_win.hpp"
+#include "window_anti_occlusion_win.hpp"
 #include "shell_taskbar_win.hpp"
 #include "cursor_vis_win.hpp"
 #include "audio.hpp"
@@ -3866,6 +3867,454 @@ inline int run_self_test() {
         (void)detect_focused_editable_text_box(&liveReason, &liveCt);
         std::printf("PASS [editable_focus]: UIA classification & live probe verified (reason=%s, ct=%ld)\n",
                     liveReason.c_str(), liveCt);
+    }
+
+    {
+        // 1. Pure compute_anti_occlusion_targets() matrix
+        const std::vector<RECT> mons = { RECT{ 0, 0, 1920, 1080 } };
+        const HWND hA = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1001));
+        const HWND hB = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1002));
+        const HWND hC = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1003));
+
+        // Non-overlapping -> empty
+        {
+            std::vector<AntiOcclusionZEntry> z = {
+                { hA, RECT{ 0, 0, 500, 500 }, false, true, false },
+                { hB, RECT{ 600, 0, 1100, 500 }, true, true, false },
+            };
+            if (!compute_anti_occlusion_targets(z, mons).empty()) {
+                std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: non-overlapping returned non-empty\n");
+                return 111;
+            }
+        }
+        // Single opaque window fully covering streamed target -> returns that occluder
+        {
+            std::vector<AntiOcclusionZEntry> z = {
+                { hA, RECT{ 100, 100, 700, 600 }, false, true, false },
+                { hB, RECT{ 100, 100, 700, 600 }, true, true, false },
+            };
+            auto res = compute_anti_occlusion_targets(z, mons);
+            if (res.size() != 1 || res[0] != hA) {
+                std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: single occluder mismatch (count=%zu)\n", res.size());
+                return 111;
+            }
+        }
+        // Two overlapping windows together fully covering streamed target -> returns both
+        {
+            std::vector<AntiOcclusionZEntry> z = {
+                { hA, RECT{ 100, 100, 420, 600 }, false, true, false },
+                { hC, RECT{ 400, 100, 700, 600 }, false, true, false },
+                { hB, RECT{ 100, 100, 700, 600 }, true, true, false },
+            };
+            auto res = compute_anti_occlusion_targets(z, mons);
+            if (res.size() != 2 || res[0] != hA || res[1] != hC) {
+                std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: split occluders mismatch (count=%zu)\n", res.size());
+                return 111;
+            }
+        }
+        // Partial overlap leaving visible strip -> empty
+        {
+            std::vector<AntiOcclusionZEntry> z = {
+                { hA, RECT{ 100, 100, 500, 600 }, false, true, false },
+                { hB, RECT{ 100, 100, 700, 600 }, true, true, false },
+            };
+            if (!compute_anti_occlusion_targets(z, mons).empty()) {
+                std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: partial overlap returned non-empty\n");
+                return 111;
+            }
+        }
+        // alreadyAppliedByUs == true still counts geometrically (no oscillation)
+        {
+            std::vector<AntiOcclusionZEntry> z = {
+                { hA, RECT{ 100, 100, 700, 600 }, false, false, true },
+                { hB, RECT{ 100, 100, 700, 600 }, true, true, false },
+            };
+            // Should stay empty in result (since eligibleOccluder=false) OR if eligibleOccluder=true return hA.
+            if (!compute_anti_occlusion_targets(z, mons).empty()) {
+                std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: ineligible alreadyApplied entry returned\n");
+                return 111;
+            }
+            z[0].eligibleOccluder = true;
+            auto res = compute_anti_occlusion_targets(z, mons);
+            if (res.size() != 1 || res[0] != hA) {
+                std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: alreadyApplied geometric stability failed\n");
+                return 111;
+            }
+        }
+        // Ineligible third-party occluder -> never selected
+        {
+            std::vector<AntiOcclusionZEntry> z = {
+                { hA, RECT{ 100, 100, 700, 600 }, false, false, false },
+                { hB, RECT{ 100, 100, 700, 600 }, true, true, false },
+            };
+            if (!compute_anti_occlusion_targets(z, mons).empty()) {
+                std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: ineligible occluder was selected\n");
+                return 111;
+            }
+        }
+        // Registry encode/decode round-trip
+        {
+            std::vector<std::pair<HWND, DWORD>> orig = { { hA, 1234u }, { hB, 5678u } };
+            auto dec = anti_occlusion_detail::decode_applied_list_from_reg(
+                anti_occlusion_detail::encode_applied_list_for_reg(orig));
+            if (dec != orig) {
+                std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: registry encode/decode round-trip failed\n");
+                return 111;
+            }
+        }
+
+        // Pure check: only occlusion-throttled browser/Electron/Firefox windows should trigger anti-occlusion.
+        {
+            const bool needOk =
+                anti_occlusion_detail::is_occlusion_throttled_window_class_or_proc(L"Chrome_WidgetWin_1", "chrome.exe") &&
+                anti_occlusion_detail::is_occlusion_throttled_window_class_or_proc(L"Chrome_WidgetWin_1", "antigravity.exe") &&
+                anti_occlusion_detail::is_occlusion_throttled_window_class_or_proc(L"MozillaWindowClass", "firefox.exe") &&
+                !anti_occlusion_detail::is_occlusion_throttled_window_class_or_proc(L"TaskManagerWindow", "taskmgr.exe") &&
+                !anti_occlusion_detail::is_occlusion_throttled_window_class_or_proc(L"Notepad", "notepad.exe") &&
+                !anti_occlusion_detail::is_occlusion_throttled_window_class_or_proc(L"CabinetWClass", "explorer.exe");
+            if (!needOk) {
+                std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: occlusion-throttled target filter mismatch\n");
+                return 111;
+            }
+        }
+
+        // 2. Live Win32 WindowAntiOcclusionManager apply, WGC capture, restore, and crash-recovery test
+        WindowAntiOcclusionManager::ScopedRegValueOverrideForTest aoRegGuard(L"AntiOcclusionHwnds_SelfTest");
+        auto pumpMsgs = []() {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+        const wchar_t* kTestCls = L"Desk2XR_XrViewWindowClass";
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = CreateSolidBrush(RGB(24, 96, 168));
+        wc.lpszClassName = kTestCls;
+        ATOM clsAtom = RegisterClassW(&wc);
+        const bool registeredCls = (clsAtom != 0);
+
+        HWND winBot = CreateWindowExW(
+            0, kTestCls, L"AO_Test_Bottom",
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            120, 120, 420, 320, nullptr, nullptr, wc.hInstance, nullptr);
+        HWND winTop = CreateWindowExW(
+            WS_EX_TOPMOST, kTestCls, L"AO_Test_Top",
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            120, 120, 420, 320, nullptr, nullptr, wc.hInstance, nullptr);
+        HWND winThirdPartyLayered = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_LAYERED, kTestCls, L"AO_Test_ThirdPartyLayered",
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            120, 120, 420, 320, nullptr, nullptr, wc.hInstance, nullptr);
+
+        auto cleanupLive = [&]() {
+            WindowAntiOcclusionManager::instance().restore_all();
+            if (winThirdPartyLayered) DestroyWindow(winThirdPartyLayered);
+            if (winTop) DestroyWindow(winTop);
+            if (winBot) DestroyWindow(winBot);
+            if (registeredCls) UnregisterClassW(kTestCls, wc.hInstance);
+            if (wc.hbrBackground) DeleteObject(wc.hbrBackground);
+        };
+
+        if (!winBot || !winTop || !winThirdPartyLayered) {
+            cleanupLive();
+            std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: CreateWindowExW failed\n");
+            return 112;
+        }
+        SetLayeredWindowAttributes(winThirdPartyLayered, 0, 180, LWA_ALPHA);
+        SetWindowPos(winThirdPartyLayered, HWND_TOPMOST, 120, 120, 420, 320, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        SetWindowPos(winTop, winThirdPartyLayered, 120, 120, 420, 320, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        SetWindowPos(winBot, winTop, 120, 120, 420, 320, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        pumpMsgs();
+
+        auto readRegVal = []() -> std::wstring {
+            HKEY hk = nullptr;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, WindowAntiOcclusionManager::kRegSubkey, 0, KEY_READ, &hk) != ERROR_SUCCESS) {
+                return {};
+            }
+            wchar_t buf[2048]{};
+            DWORD bytes = sizeof(buf) - sizeof(wchar_t);
+            DWORD type = 0;
+            std::wstring out;
+            if (RegQueryValueExW(hk, WindowAntiOcclusionManager::active_reg_value_name(), nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(buf), &bytes) == ERROR_SUCCESS && type == REG_SZ) {
+                out = buf;
+            }
+            RegCloseKey(hk);
+            return out;
+        };
+
+        // Guard against a concurrently running Desk2XR host anti-occluding our temporary topmost test window.
+        const DWORD selfPidAo = GetCurrentProcessId();
+        WindowAntiOcclusionManager::restore_hwnd_if_anti_occluded(winTop, selfPidAo);
+        const LONG_PTR origTopEx = GetWindowLongPtrW(winTop, GWL_EXSTYLE);
+        const LONG_PTR expectedUnlayeredTopEx = origTopEx & ~static_cast<LONG_PTR>(WS_EX_LAYERED);
+        WindowAntiOcclusionManager::instance().reconcile({ winBot }, true);
+        pumpMsgs();
+
+        const LONG_PTR appliedTopEx = GetWindowLongPtrW(winTop, GWL_EXSTYLE);
+        BYTE topAlpha = 0, tpAlpha = 0;
+        DWORD topFlags = 0, tpFlags = 0;
+        bool gotTopLwa = GetLayeredWindowAttributes(winTop, nullptr, &topAlpha, &topFlags) != FALSE;
+        bool gotTpLwa = GetLayeredWindowAttributes(winThirdPartyLayered, nullptr, &tpAlpha, &tpFlags) != FALSE;
+        if ((appliedTopEx & WS_EX_LAYERED) == 0 || !gotTopLwa ||
+            (topFlags & LWA_ALPHA) == 0 || topAlpha != WindowAntiOcclusionManager::kAntiOcclusionAlpha) {
+            cleanupLive();
+            std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: reconcile did not apply alpha=254 (ex=0x%llx lwa=%d alpha=%u)\n",
+                         static_cast<unsigned long long>(appliedTopEx), gotTopLwa ? 1 : 0, topAlpha);
+            return 112;
+        }
+        if (!gotTpLwa || tpAlpha != 180) {
+            cleanupLive();
+            std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: third-party layered window was modified (alpha=%u)\n", tpAlpha);
+            return 112;
+        }
+        if (readRegVal().empty()) {
+            cleanupLive();
+            std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: registry persistence value missing after apply\n");
+            return 112;
+        }
+
+        // Verify WGC capture on winTop while alpha=254 succeeds cleanly
+        {
+            D3DContext aoD3d;
+            if (create_d3d_context(aoD3d, nullptr)) {
+                WgcCapture aoCap;
+                if (!aoCap.start_window(aoD3d, winTop) || !aoCap.wait_first_frame(800)) {
+                    cleanupLive();
+                    std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: WgcCapture failed on alpha=254 window\n");
+                    return 112;
+                }
+                aoCap.stop();
+            }
+        }
+
+        // Verify restore_all()
+        WindowAntiOcclusionManager::instance().restore_all();
+        pumpMsgs();
+        const LONG_PTR restoredTopEx = GetWindowLongPtrW(winTop, GWL_EXSTYLE);
+        if (restoredTopEx != expectedUnlayeredTopEx) {
+            cleanupLive();
+            std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: restore_all exStyle mismatch (got=0x%llx want=0x%llx)\n",
+                         static_cast<unsigned long long>(restoredTopEx), static_cast<unsigned long long>(expectedUnlayeredTopEx));
+            return 112;
+        }
+        if (!readRegVal().empty()) {
+            cleanupLive();
+            std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: registry persistence value not deleted on restore_all\n");
+            return 112;
+        }
+
+        // Verify crash recovery (recover_stale_on_boot) restores orphan alpha=254 and leaves third-party alpha=180 intact
+        DWORD selfPid = GetCurrentProcessId();
+        SetWindowLongPtrW(winTop, GWL_EXSTYLE, origTopEx | WS_EX_LAYERED);
+        SetLayeredWindowAttributes(winTop, 0, WindowAntiOcclusionManager::kAntiOcclusionAlpha, LWA_ALPHA);
+        {
+            std::wstring enc = anti_occlusion_detail::encode_applied_list_for_reg({
+                { winTop, selfPid },
+                { winThirdPartyLayered, selfPid }
+            });
+            HKEY hk = nullptr;
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, WindowAntiOcclusionManager::kRegSubkey, 0, nullptr, 0,
+                                KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+                RegSetValueExW(hk, WindowAntiOcclusionManager::active_reg_value_name(), 0, REG_SZ,
+                               reinterpret_cast<const BYTE*>(enc.c_str()),
+                               static_cast<DWORD>((enc.size() + 1) * sizeof(wchar_t)));
+                RegCloseKey(hk);
+            }
+        }
+        WindowAntiOcclusionManager::recover_stale_on_boot();
+        pumpMsgs();
+        const LONG_PTR recTopEx = GetWindowLongPtrW(winTop, GWL_EXSTYLE);
+        tpAlpha = 0;
+        gotTpLwa = GetLayeredWindowAttributes(winThirdPartyLayered, nullptr, &tpAlpha, &tpFlags) != FALSE;
+        if (recTopEx != expectedUnlayeredTopEx || !readRegVal().empty() || !gotTpLwa || tpAlpha != 180) {
+            cleanupLive();
+            std::fprintf(stderr, "FAIL [WindowAntiOcclusion]: recover_stale_on_boot mismatch (recEx=0x%llx orig=0x%llx tpAlpha=%u regEmpty=%d)\n",
+                         static_cast<unsigned long long>(recTopEx),
+                         static_cast<unsigned long long>(expectedUnlayeredTopEx),
+                         tpAlpha,
+                         readRegVal().empty() ? 1 : 0);
+            return 112;
+        }
+
+        cleanupLive();
+        std::printf("PASS [WindowAntiOcclusion]: pure region solver, alpha=254 apply/WGC/restore, third-party protection, and crash recovery verified\n");
+    }
+
+    {
+        // 1. WgcCapture::wait_for_wake_only must sleep for timeout even when m_seq > 0, and wake promptly on wake().
+        {
+            WgcCapture wakeCap;
+            D3DContext wakeD3d;
+            const wchar_t* kWakeCls = L"Desk2XR_WakeTestClass";
+            WNDCLASSW wc{};
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.hbrBackground = CreateSolidBrush(RGB(12, 34, 56));
+            wc.lpszClassName = kWakeCls;
+            bool regOk = (RegisterClassW(&wc) != 0);
+            HWND hw = CreateWindowExW(0, kWakeCls, L"WakeTest", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                      80, 80, 320, 240, nullptr, nullptr, wc.hInstance, nullptr);
+            auto cleanupWake = [&]() {
+                wakeCap.stop();
+                if (hw) DestroyWindow(hw);
+                if (regOk) UnregisterClassW(kWakeCls, wc.hInstance);
+                if (wc.hbrBackground) DeleteObject(wc.hbrBackground);
+            };
+            if (!hw || !create_d3d_context(wakeD3d, nullptr) ||
+                !wakeCap.start_window(wakeD3d, hw) || !wakeCap.wait_first_frame(800)) {
+                cleanupWake();
+                std::fprintf(stderr, "FAIL [StreamPacingAndSystrayIdle]: failed to init WgcCapture for wake test\n");
+                return 113;
+            }
+            const uint64_t wkSeq = wakeCap.latest_wake_seq();
+            auto t0 = std::chrono::steady_clock::now();
+            (void)wakeCap.wait_for_wake_only(wkSeq, 40);
+            auto sleepMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            if (sleepMs < 25) {
+                cleanupWake();
+                std::fprintf(stderr, "FAIL [StreamPacingAndSystrayIdle]: wait_for_wake_only returned too early (%lldms, seq=%llu)\n",
+                             static_cast<long long>(sleepMs), wakeCap.latest_seq());
+                return 113;
+            }
+            const uint64_t wkSeq2 = wakeCap.latest_wake_seq();
+            std::thread waker([&wakeCap]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                wakeCap.wake();
+            });
+            auto t1 = std::chrono::steady_clock::now();
+            bool woke = wakeCap.wait_for_wake_only(wkSeq2, 200);
+            auto wakeMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
+            const bool interval100Ok = wakeCap.set_min_update_interval_ms(100u) &&
+                                       wakeCap.current_min_update_interval_ms() == 100u;
+            const bool interval1Ok = wakeCap.set_min_update_interval_ms(1u) &&
+                                     wakeCap.current_min_update_interval_ms() == 1u;
+            WgcCapture::ScopedBorrowedFrame bf;
+            const bool borrowOk = wakeCap.borrow_latest_frame(bf) && bf.tex != nullptr && bf.w > 0 && bf.h > 0;
+            bf.reset();
+            waker.join();
+            cleanupWake();
+            if (!woke || wakeMs >= 100 || !interval100Ok || !interval1Ok || !borrowOk) {
+                std::fprintf(stderr, "FAIL [StreamPacingAndSystrayIdle]: wait_for_wake_only/interval/borrow failed (woke=%d ms=%lld i100=%d i1=%d borrow=%d)\n",
+                             woke ? 1 : 0, static_cast<long long>(wakeMs), interval100Ok ? 1 : 0, interval1Ok ? 1 : 0, borrowOk ? 1 : 0);
+                return 113;
+            }
+        }
+
+        // 2. GpuTextureChangeDetector: initial true, unchanged false, 1px edit true, unchanged false, reset true.
+        {
+            D3DContext detD3d;
+            if (!create_d3d_context(detD3d, nullptr)) {
+                std::fprintf(stderr, "FAIL [StreamPacingAndSystrayIdle]: create_d3d_context failed for change detector test\n");
+                return 114;
+            }
+            constexpr uint32_t kTW = 128u, kTH = 64u;
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = kTW;
+            td.Height = kTH;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            std::vector<uint8_t> buf(kTW * kTH * 4u, 0x22u);
+            D3D11_SUBRESOURCE_DATA init{ buf.data(), kTW * 4u, 0 };
+            winrt::com_ptr<ID3D11Texture2D> tex;
+            if (FAILED(detD3d.device->CreateTexture2D(&td, &init, tex.put()))) {
+                std::fprintf(stderr, "FAIL [StreamPacingAndSystrayIdle]: CreateTexture2D failed\n");
+                return 114;
+            }
+            GpuTextureChangeDetector det;
+            bool c1 = det.has_changed(detD3d.device.get(), detD3d.context.get(), tex.get(), kTW, kTH);
+            bool c2 = det.has_changed(detD3d.device.get(), detD3d.context.get(), tex.get(), kTW, kTH);
+            buf[(kTH / 2u) * kTW * 4u + (kTW / 2u) * 4u + 1u] = 0x99u; // flip 1 pixel
+            detD3d.context->UpdateSubresource(tex.get(), 0, nullptr, buf.data(), kTW * 4u, 0);
+            bool c3 = det.has_changed(detD3d.device.get(), detD3d.context.get(), tex.get(), kTW, kTH);
+            bool c4 = det.has_changed(detD3d.device.get(), detD3d.context.get(), tex.get(), kTW, kTH);
+            det.reset();
+            bool c5 = det.has_changed(detD3d.device.get(), detD3d.context.get(), tex.get(), kTW, kTH);
+            // Sub-region check: edits outside (32,16,48,24) must return false; edits inside must return true.
+            GpuTextureChangeDetector rdet;
+            bool r1 = rdet.has_changed_region(detD3d.device.get(), detD3d.context.get(), tex.get(), kTW, kTH, 32u, 16u, 48u, 24u);
+            bool r2 = rdet.has_changed_region(detD3d.device.get(), detD3d.context.get(), tex.get(), kTW, kTH, 32u, 16u, 48u, 24u);
+            buf[2u * kTW * 4u + 2u * 4u + 1u] = 0xAAu; // outside sub-rect
+            detD3d.context->UpdateSubresource(tex.get(), 0, nullptr, buf.data(), kTW * 4u, 0);
+            bool r3 = rdet.has_changed_region(detD3d.device.get(), detD3d.context.get(), tex.get(), kTW, kTH, 32u, 16u, 48u, 24u);
+            buf[24u * kTW * 4u + 40u * 4u + 1u] = 0xCCu; // inside sub-rect
+            detD3d.context->UpdateSubresource(tex.get(), 0, nullptr, buf.data(), kTW * 4u, 0);
+            bool r4 = rdet.has_changed_region(detD3d.device.get(), detD3d.context.get(), tex.get(), kTW, kTH, 32u, 16u, 48u, 24u);
+            bool r5 = rdet.has_changed_region(detD3d.device.get(), detD3d.context.get(), tex.get(), kTW, kTH, 32u, 16u, 48u, 24u);
+            if (!c1 || c2 || !c3 || c4 || !c5 || !r1 || r2 || r3 || !r4 || r5) {
+                std::fprintf(stderr, "FAIL [StreamPacingAndSystrayIdle]: GpuTextureChangeDetector mismatch (%d,%d,%d,%d,%d | %d,%d,%d,%d,%d)\n",
+                             c1, c2, c3, c4, c5, r1, r2, r3, r4, r5);
+                return 114;
+            }
+        }
+
+        // 3. WindowMinorResizeDebouncer: debounce 1-12px jitter (incl. 8px at 200% DPI), reset on bounce-back, fire >=800ms, immediate >12px.
+        {
+            WindowMinorResizeDebouncer deb;
+            if (deb.should_reinit(2560, 1600, 2560, 1598, 1000) ||
+                deb.should_reinit(2560, 1600, 2560, 1598, 1700) ||
+                deb.should_reinit(2560, 1600, 2560, 1600, 1750) || // bounce-back resets timer
+                deb.should_reinit(2560, 1600, 2560, 1598, 1800) || // fresh timer starts at 1800
+                deb.should_reinit(2560, 1600, 2560, 1598, 2500) || // 700ms < 800ms
+                !deb.should_reinit(2560, 1600, 2560, 1598, 2600) || // 800ms >= 800ms -> reinit
+                deb.should_reinit(1442, 1540, 1442, 1548, 3000) || // 8px jitter debounced
+                deb.should_reinit(1442, 1540, 1442, 1548, 3700) || // 700ms < 800ms
+                !deb.should_reinit(1442, 1540, 1442, 1548, 3800) || // 800ms >= 800ms -> reinit
+                !deb.should_reinit(2560, 1600, 2560, 1580, 3900)) { // >12px -> immediate reinit
+                std::fprintf(stderr, "FAIL [StreamPacingAndSystrayIdle]: WindowMinorResizeDebouncer logic mismatch\n");
+                return 115;
+            }
+        }
+
+        // 4. VideoEncoderMF odd-dimension (129x65 -> 256x256 or 257x257 -> 256x256) alternating 2-texture VP cache test.
+        {
+            D3DContext encD3d;
+            if (!create_d3d_context(encD3d, nullptr)) {
+                std::fprintf(stderr, "FAIL [StreamPacingAndSystrayIdle]: create_d3d_context failed for odd-dim encoder test\n");
+                return 116;
+            }
+            constexpr uint32_t kOddW = 257u, kOddH = 257u;
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = kOddW;
+            td.Height = kOddH;
+            td.MipLevels = 1u;
+            td.ArraySize = 1u;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1u;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            std::vector<uint32_t> pxA(kOddW * kOddH, 0xFF204060u);
+            std::vector<uint32_t> pxB(kOddW * kOddH, 0xFF604020u);
+            D3D11_SUBRESOURCE_DATA initA{ pxA.data(), kOddW * 4u, 0u };
+            D3D11_SUBRESOURCE_DATA initB{ pxB.data(), kOddW * 4u, 0u };
+            winrt::com_ptr<ID3D11Texture2D> texA, texB;
+            if (FAILED(encD3d.device->CreateTexture2D(&td, &initA, texA.put())) ||
+                FAILED(encD3d.device->CreateTexture2D(&td, &initB, texB.put()))) {
+                std::fprintf(stderr, "FAIL [StreamPacingAndSystrayIdle]: odd-dim texture creation failed\n");
+                return 116;
+            }
+            VideoEncoderMF mfEnc;
+            EncodedFrame efA, efB;
+            const bool initOk = mfEnc.init(encD3d.device.get(), encD3d.context.get(), kOddW, kOddH, 30u, 4000000u,
+                                           VideoCodecPref::H264, encD3d.hasAdapterLuid ? &encD3d.adapterLuid : nullptr, 0);
+            const bool encOkA = initOk && mfEnc.encode_bgra(texA.get(), kOddW, kOddH, 0ULL, efA) && !efA.data.empty();
+            const bool encOkB = initOk && mfEnc.encode_bgra(texB.get(), kOddW, kOddH, 33333ULL, efB) && !efB.data.empty();
+            const bool sizeOk = (mfEnc.enc_width() == 256u && mfEnc.enc_height() == 256u);
+            mfEnc.shutdown();
+            if (!initOk || !encOkA || !encOkB || !sizeOk) {
+                std::fprintf(stderr, "FAIL [StreamPacingAndSystrayIdle]: odd-dim VideoEncoderMF failed (init=%d A=%d B=%d sz=%d %ux%u)\n",
+                             initOk ? 1 : 0, encOkA ? 1 : 0, encOkB ? 1 : 0, sizeOk ? 1 : 0, mfEnc.enc_width(), mfEnc.enc_height());
+                return 116;
+            }
+        }
+        std::printf("PASS [StreamPacingAndSystrayIdle]: wait_for_wake_only, GpuTextureChangeDetector, and WindowMinorResizeDebouncer verified\n");
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");

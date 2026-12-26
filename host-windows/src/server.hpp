@@ -27,6 +27,7 @@
 #include "clipboard_win.hpp"
 #include "notification_watch_win.hpp"
 #include "window_tools_win.hpp"
+#include "window_anti_occlusion_win.hpp"
 #include "shell_taskbar_win.hpp"
 #include "thumbnail.hpp"
 #include "discovery.hpp"
@@ -131,6 +132,7 @@ public:
         } else {
             m_hostShutdownAnnounced.store(true, std::memory_order_release);
             m_hostShutdownConfirmed.store(true, std::memory_order_release);
+            WindowAntiOcclusionManager::instance().restore_all();
             DESK2XR_LOG_INFO("[power] WM_ENDSESSION(confirmed) -> ending active streams");
         }
     }
@@ -298,6 +300,7 @@ public:
             m_thumbMgr.stop();
         }
         m_displayMgr.stop();
+        WindowAntiOcclusionManager::instance().restore_all();
     }
 
     bool run() {
@@ -902,6 +905,7 @@ private:
         auto popupsEmptySinceTp = std::chrono::steady_clock::now();
         std::vector<RECT> activePopupClipRects;
         std::vector<RECT> lastCompositedPopupClipRects;
+        RECT activePopupUnionRect{};
         size_t lastLoggedPopupRectCount = 0;
         auto resetPopupMonOverlay = [&]() {
             popupMonCap.stop();
@@ -909,7 +913,9 @@ private:
             popupMonActive = false;
             popupMonHmon = nullptr;
             lastPopupMonSeq = 0;
+            activePopupUnionRect = RECT{};
             lastCompositedPopupClipRects.clear();
+            gpu.popupChangeDet.reset();
         };
         bool started = false;
         bool gotWgcFrame = false;
@@ -960,6 +966,7 @@ private:
         RECT systrayCropScreenRect{ 0, 0, 0, 0 };
         uint32_t systrayEncW = 0, systrayEncH = 0;
         bool systrayCropActive = false;
+        WindowMinorResizeDebouncer winResizeDebouncer;
         bool hasFlyoutClosedSince = false;
         std::chrono::steady_clock::time_point flyoutClosedSinceTp{};
         bool flyoutHadShellForeground = false;
@@ -1289,6 +1296,7 @@ private:
                     udpTarget->relMouse.release_all();
                 }
                 bool anyVideoLeft = false;
+                std::vector<HWND> remainingWindowHwnds;
                 if (registered) {
                     {
                         std::lock_guard<std::mutex> lock(mtx);
@@ -1302,6 +1310,7 @@ private:
                         for (const auto& a : list) {
                             if (a.isVideo && a.alive && a.alive->load()) {
                                 anyVideoLeft = true;
+                                if (a.windowHwnd) remainingWindowHwnds.push_back(a.windowHwnd);
                                 if (a.isFocused && a.isFocused->load()) {
                                     any = true;
                                     if (a.isCursorLocked && a.isCursorLocked->load()) {
@@ -1313,6 +1322,7 @@ private:
                         anyFocusedFlag.store(any, std::memory_order_relaxed);
                         anyFocusedCursorLockedFlag.store(anyLocked, std::memory_order_relaxed);
                     }
+                    WindowAntiOcclusionManager::instance().reconcile(remainingWindowHwnds);
                     PcKeyboardBridgeSession::notify_stream_focus_changed();
                 }
                 shutdown(sock, SD_BOTH);
@@ -1336,9 +1346,12 @@ private:
                     shutdown(existing.sock, SD_BOTH);
                 }
             }
-            m_activeStreams.push_back({ streamKey, &sessionAlive, s, true, &clientWindowFocused, &streamCursorLocked, udpTarget });
+            m_activeStreams.push_back({ streamKey, &sessionAlive, s, true, &clientWindowFocused, &streamCursorLocked, udpTarget, isWindow ? targetHwnd : nullptr });
             refresh_any_video_stream_focused_locked();
             sessionGuard.registered = true;
+        }
+        if (isWindow) {
+            sync_app_window_anti_occlusion(true);
         }
 
         std::atomic<int64_t> lastHoverZCheckMs{ 0 };
@@ -1366,6 +1379,7 @@ private:
                 optHitPt,
                 [](HWND hw) { return SysBridgeClient::instance().focus_window(hw); }
             );
+            sync_app_window_anti_occlusion(true);
         };
 
         auto processStreamV2Message = [&](uint8_t chan, uint16_t msgType, const std::vector<uint8_t>& plain) {
@@ -2473,6 +2487,7 @@ private:
                                 if (create_d3d_context(freshD3d, newHmon)) {
                                     resetPopupMonOverlay();
                                     gpu.adopt_fresh_device(std::move(freshD3d), enc);
+                                    winResizeDebouncer.reset();
                                     encoderReady = false;
                                     deviceLost = false;
                                     ok = cap.start_monitor(gpu.d3d, newHmon);
@@ -2559,6 +2574,7 @@ private:
                         if (create_d3d_context(freshD3d, nullptr)) {
                             resetPopupMonOverlay();
                             gpu.adopt_fresh_device(std::move(freshD3d), enc);
+                            winResizeDebouncer.reset();
                             encoderReady = false;
                             ok = cap.start_window(gpu.d3d, targetHwnd) && cap.wait_first_frame(1500);
                         }
@@ -2585,6 +2601,7 @@ private:
                 lastPopupZSyncWakeSeq = curWakeSeq;
                 RECT popupUnionRc{};
                 collect_active_popup_overlay_rects_for_window(targetHwnd, activePopupClipRects, &popupUnionRc);
+                activePopupUnionRect = activePopupClipRects.empty() ? RECT{} : popupUnionRc;
                 if (activePopupClipRects.size() != lastLoggedPopupRectCount) {
                     lastLoggedPopupRectCount = activePopupClipRects.size();
                     if (!activePopupClipRects.empty()) {
@@ -2603,6 +2620,8 @@ private:
                         MONITORINFO mi{};
                         mi.cbSize = sizeof(mi);
                         if (wantHmon && GetMonitorInfoW(wantHmon, &mi) && popupMonCap.start_monitor(gpu.d3d, wantHmon)) {
+                            popupMonCap.set_min_update_interval_ms(curIsFg ? 16u : 33u);
+                            gpu.popupChangeDet.reset();
                             popupMonCap.wait_first_frame(45);
                             popupMonActive = true;
                             popupMonHmon = wantHmon;
@@ -2616,6 +2635,12 @@ private:
                 }
             }
             const bool hasActiveWindowPopups = isWindow && popupMonActive && !activePopupClipRects.empty();
+            if (popupMonActive) {
+                popupMonCap.set_min_update_interval_ms(curIsFg ? 16u : 33u);
+            }
+            if (!hasActiveWindowPopups) {
+                gpu.popupChangeDet.reset();
+            }
             const uint64_t curPopupMonSeq = hasActiveWindowPopups ? popupMonCap.latest_seq() : 0;
             bool popupRectsChanged = false;
             if (hasActiveWindowPopups) {
@@ -2632,12 +2657,33 @@ private:
             } else if (!lastCompositedPopupClipRects.empty()) {
                 lastCompositedPopupClipRects.clear();
             }
+            bool popupMonChanged = false;
+            if (hasActiveWindowPopups && curPopupMonSeq != 0 && curPopupMonSeq != lastPopupMonSeq) {
+                if ((curSeq != lastSeq) || popupRectsChanged || (hadActivePopupsLastIter != hasActiveWindowPopups)) {
+                    popupMonChanged = true;
+                } else {
+                    uint64_t checkedPopupSeq = 0;
+                    popupMonChanged = popupMonCap.has_region_changed(
+                        gpu.d3d.device.get(), gpu.d3d.context.get(), gpu.popupChangeDet,
+                        static_cast<int>(activePopupUnionRect.left - popupMonRect.left),
+                        static_cast<int>(activePopupUnionRect.top - popupMonRect.top),
+                        static_cast<int>(activePopupUnionRect.right - popupMonRect.left),
+                        static_cast<int>(activePopupUnionRect.bottom - popupMonRect.top),
+                        checkedPopupSeq);
+                    if (!popupMonChanged && checkedPopupSeq != 0) {
+                        lastPopupMonSeq = checkedPopupSeq;
+                    }
+                }
+            }
             const bool popupOverlayDirty =
-                (hasActiveWindowPopups && curPopupMonSeq != 0 && curPopupMonSeq != lastPopupMonSeq) ||
+                popupMonChanged ||
                 (hasActiveWindowPopups && popupRectsChanged) ||
                 (isWindow && (hadActivePopupsLastIter != hasActiveWindowPopups));
             if ((now - lastTierEval) >= std::chrono::milliseconds(250)) {
                 lastTierEval = now;
+                if (isWindow) {
+                    sync_app_window_anti_occlusion(false);
+                }
                 size_t videoStreams = 0;
                 size_t fgStreams = 0;
                 {
@@ -2900,17 +2946,31 @@ private:
                                               udpTarget->lastInputMs.load(std::memory_order_relaxed)))
                 : INT64_MAX;
             const bool recentWinInputKeepWarm = isWindow && (hasActiveWindowPopups || (recentWinInputAgeMs >= 0 && recentWinInputAgeMs < 500));
-            if (needInitialBurst || seqAdvanced || cursorChanged || cursorLockChanged || flyoutChanged || wantIdrNow || recentWinInputKeepWarm) {
+            const bool systrayIdleCheckMode =
+                isShellSystrayOnly && !curIsFg && !effCurVis && !fastShellPoll && !shellState.hasActiveFlyout;
+            if (needInitialBurst ||
+                (seqAdvanced && !(useSystrayGpuCrop && systrayCropActive)) ||
+                cursorChanged || cursorLockChanged || flyoutChanged || wantIdrNow || recentWinInputKeepWarm) {
                 lastMotionTp = now;
                 idlePolish.on_motion(now, enc.is_nvenc());
             }
             const uint16_t capFpsNow = clientFpsCap.load(std::memory_order_relaxed);
             const bool fpsCappedBelowTarget = (capFpsNow > 0u && capFpsNow < static_cast<uint16_t>(fps));
+            uint32_t desiredWgcIntervalMs = 1u;
+            if (systrayIdleCheckMode) {
+                desiredWgcIntervalMs = 100u;
+            } else if (fpsCappedBelowTarget && capFpsNow > 0u) {
+                const uint32_t rawMs = 1000u / static_cast<uint32_t>(capFpsNow);
+                desiredWgcIntervalMs = std::clamp<uint32_t>(rawMs > 4u ? (rawMs - 4u) : 1u, 1u, 120u);
+            } else if (!curIsFg) {
+                desiredWgcIntervalMs = 28u;
+            }
+            cap.set_min_update_interval_ms(desiredWgcIntervalMs);
             const auto effMinInterval = fpsCappedBelowTarget
                 ? std::chrono::microseconds(1000000 / capFpsNow - 1200)
-                : curMinInterval;
+                : (systrayIdleCheckMode ? std::chrono::microseconds(100000) : curMinInterval);
             bool hasNewFrame = flyoutChanged ||
-                               (seqAdvanced && ((vsyncNativeRate && !fpsCappedBelowTarget) || (now - lastEncode) >= effMinInterval)) ||
+                               (seqAdvanced && ((vsyncNativeRate && !fpsCappedBelowTarget && !systrayIdleCheckMode) || (now - lastEncode) >= effMinInterval)) ||
                                (cursorChanged && (now - lastEncode) >= effMinInterval) ||
                                cursorLockChanged;
             StillnessPolishController::IdleAction idleAct =
@@ -2923,7 +2983,7 @@ private:
                     break;
                 }
                 idlePolish.note_socket_write(now);
-                cap.wait_for_frame_or_wake(lastSeq, curWakeSeq, curIsFg ? 24u : 45u);
+                cap.wait_for_frame_or_wake(curSeq, curWakeSeq, curIsFg ? 24u : 45u);
                 continue;
             }
             const bool wantPolishFrame = (idleAct == StillnessPolishController::IdleAction::SendPolishFrame);
@@ -2937,7 +2997,8 @@ private:
                     auto targetUs = effMinInterval.count();
                     if (targetUs > elapsedUs) {
                         uint32_t remMs = static_cast<uint32_t>((targetUs - elapsedUs + 999) / 1000);
-                        waitMs = std::clamp<uint32_t>(remMs, 1u, fpsCappedBelowTarget ? 100u : 16u);
+                        uint32_t maxWaitMs = (fpsCappedBelowTarget || systrayIdleCheckMode) ? 100u : 33u;
+                        waitMs = std::clamp<uint32_t>(remMs, 1u, maxWaitMs);
                     } else {
                         waitMs = 1u;
                     }
@@ -2945,7 +3006,11 @@ private:
                 if (fastShellPoll) {
                     waitMs = std::min<uint32_t>(waitMs, 6u);
                 }
-                cap.wait_for_frame_or_wake(lastSeq, curWakeSeq, waitMs);
+                if (seqAdvanced || cursorChanged) {
+                    cap.wait_for_wake_only(curWakeSeq, waitMs);
+                } else {
+                    cap.wait_for_frame_or_wake(curSeq, curWakeSeq, waitMs);
+                }
                 continue;
             }
 
@@ -2960,17 +3025,33 @@ private:
             }
 
             const bool pendingUnlockVerify = (!isWindow && secTrans.has_pending_post_unlock_verify());
+            const bool allowCursorComposite = (!hasActiveWindowPopups && (!isWindow || effCurVis));
             ID3D11Texture2D* directEncTex = (!pendingUnlockVerify && !isShellTaskbar && !hasActiveWindowPopups && encoderReady)
                 ? enc.direct_bgra_input_texture(curW, curH)
                 : nullptr;
             bool usedDirectEncTex = false;
+            const bool canZeroCopyBorrow = (!directEncTex && !allowCursorComposite && !hasActiveWindowPopups &&
+                                            !isShellTaskbar && !pendingUnlockVerify);
+            WgcCapture::ScopedBorrowedFrame borrowedFrame;
+            ID3D11Texture2D* activeFrameTex = nullptr;
             uint32_t w = 0, h = 0;
             uint64_t seq = 0;
-            if (!cap.copy_latest_frame(gpu.d3d.device.get(), gpu.d3d.context.get(), gpu.frameCopy, w, h, seq,
-                                       directEncTex, curW, curH, &usedDirectEncTex,
-                                       (!hasActiveWindowPopups && (!isWindow || effCurVis)))) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                continue;
+            if (canZeroCopyBorrow) {
+                if (!cap.borrow_latest_frame(borrowedFrame)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    continue;
+                }
+                activeFrameTex = borrowedFrame.tex;
+                w = borrowedFrame.w;
+                h = borrowedFrame.h;
+                seq = borrowedFrame.seq;
+            } else {
+                if (!cap.copy_latest_frame(gpu.d3d.device.get(), gpu.d3d.context.get(), gpu.frameCopy, w, h, seq,
+                                           directEncTex, curW, curH, &usedDirectEncTex, allowCursorComposite)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    continue;
+                }
+                activeFrameTex = usedDirectEncTex ? directEncTex : gpu.frameCopy.get();
             }
             if (hasActiveWindowPopups) {
                 uint32_t pmW = 0, pmH = 0;
@@ -2984,6 +3065,17 @@ private:
                         gpu.d3d.context.get(), gpu.frameCopy.get(), w, h, winVisRc,
                         popupMonFrameCopy.get(), pmW, pmH, popupMonRect, activePopupClipRects
                     );
+                    const int px0 = std::max<int>(0, static_cast<int>(activePopupUnionRect.left - popupMonRect.left));
+                    const int py0 = std::max<int>(0, static_cast<int>(activePopupUnionRect.top - popupMonRect.top));
+                    const int px1 = std::min<int>(static_cast<int>(pmW), static_cast<int>(activePopupUnionRect.right - popupMonRect.left));
+                    const int py1 = std::min<int>(static_cast<int>(pmH), static_cast<int>(activePopupUnionRect.bottom - popupMonRect.top));
+                    if (px1 > px0 && py1 > py0) {
+                        (void)gpu.popupChangeDet.has_changed_region(
+                            gpu.d3d.device.get(), gpu.d3d.context.get(), popupMonFrameCopy.get(),
+                            pmW, pmH,
+                            static_cast<uint32_t>(px0), static_cast<uint32_t>(py0),
+                            static_cast<uint32_t>(px1 - px0), static_cast<uint32_t>(py1 - py0));
+                    }
                     lastPopupMonSeq = pmSeq;
                     lastCompositedPopupClipRects = activePopupClipRects;
                 }
@@ -3031,14 +3123,14 @@ private:
                     m_thumbMgr.poll_pending_readback_only(gpu.d3d.context.get(), gpu.streamThumbRes);
                 } else if ((now - lastThumbPush) >= std::chrono::milliseconds(1600)) {
                     lastThumbPush = now;
-                    ID3D11Texture2D* thumbSrcTex = usedDirectEncTex ? directEncTex : gpu.frameCopy.get();
+                    ID3D11Texture2D* thumbSrcTex = activeFrameTex;
                     m_thumbMgr.update_from_stream(streamThumbKey, gpu.d3d.device.get(), gpu.d3d.context.get(),
                                                   thumbSrcTex, w, h, gpu.streamThumbRes);
                 }
             }
 
             bool resChanged = false;
-            ID3D11Texture2D* encSrcTex = gpu.frameCopy.get();
+            ID3D11Texture2D* encSrcTex = activeFrameTex;
             uint32_t encSrcW = w;
             uint32_t encSrcH = h;
             bool allowFlyoutReinit = true;
@@ -3159,8 +3251,44 @@ private:
 
             const bool systrayCropSizeChanged =
                 systrayCropActive && (encSrcW != systrayEncW || encSrcH != systrayEncH);
+            if (useSystrayGpuCrop && systrayCropActive && gpu.shellMaskedTex) {
+                const bool systrayPixelsChanged = gpu.systrayChangeDet.has_changed(
+                    gpu.d3d.device.get(), gpu.d3d.context.get(),
+                    gpu.shellMaskedTex.get(), encSrcW, encSrcH
+                );
+                if (encoderReady && !needInitialBurst && !wantPolishFrame &&
+                    !systrayCropSizeChanged && !wantIdrNow && !flyoutChanged &&
+                    !cursorChanged && !cursorLockChanged && !systrayPixelsChanged) {
+                    lastSeq = seq;
+                    lastEncode = now;
+                    if (idlePolish.evaluate_idle(now, abr->current_tier(), enc.is_nvenc(), effectiveBitrate) ==
+                        StillnessPolishController::IdleAction::SendKeepalive) {
+                        if (!sendIdleKeepalivePacket()) {
+                            sessionAlive.store(false);
+                            break;
+                        }
+                        idlePolish.note_socket_write(now);
+                    }
+                    continue;
+                }
+                if (systrayPixelsChanged) {
+                    lastMotionTp = now;
+                    idlePolish.on_motion(now, enc.is_nvenc());
+                }
+            }
+            const bool rawResChanged = (!isShellFlyoutOnly && !systrayCropActive && (w != curW || h != curH));
+            const bool wantResReinit = rawResChanged && (
+                !isWindow || !encoderReady ||
+                winResizeDebouncer.should_reinit(curW, curH, w, h, now_steady_ms())
+            );
+            if (!rawResChanged && isWindow) {
+                winResizeDebouncer.reset();
+            }
+            if (rawResChanged && !wantResReinit) {
+                usedDirectEncTex = false;
+            }
             if (!encoderReady ||
-                (!isShellFlyoutOnly && !systrayCropActive && (w != curW || h != curH)) ||
+                wantResReinit ||
                 systrayCropSizeChanged ||
                 (isShellFlyoutOnly && allowFlyoutReinit &&
                  (std::abs(static_cast<int>(encSrcW) - static_cast<int>(flyoutEncW)) >= 4 ||
@@ -3190,6 +3318,8 @@ private:
                 encoderReady = true;
                 curW = w;
                 curH = h;
+                winResizeDebouncer.reset();
+                gpu.systrayChangeDet.reset();
                 if (isShellFlyoutOnly) {
                     flyoutEncW = encSrcW;
                     flyoutEncH = encSrcH;
@@ -3217,6 +3347,7 @@ private:
 
             if (forceIdrFlag.exchange(false)) {
                 enc.force_keyframe();
+                gpu.systrayChangeDet.reset();
                 idlePolish.on_motion(now, enc.is_nvenc());
             }
 
@@ -3256,6 +3387,7 @@ private:
             bool encOk = usedDirectEncTex
                 ? enc.encode_precopied_input(ptsUs, ef)
                 : enc.encode_bgra(encSrcTex, encSrcW, encSrcH, ptsUs, ef);
+            borrowedFrame.reset();
             if (polishGuard.active) {
                 enc.set_polish_mode(false);
                 polishGuard.active = false;
@@ -3648,7 +3780,27 @@ private:
         std::atomic<bool>* isFocused = nullptr;
         std::atomic<bool>* isCursorLocked = nullptr;
         std::shared_ptr<UdpStreamTarget> udpTarget;
+        HWND windowHwnd = nullptr;
     };
+    std::atomic<int64_t> m_lastAntiOcclusionSyncMs{ 0 };
+    void sync_app_window_anti_occlusion(bool forceImmediate = false) {
+        const int64_t nowMs = anti_occlusion_detail::steady_now_ms();
+        if (!forceImmediate) {
+            const int64_t prevMs = m_lastAntiOcclusionSyncMs.load(std::memory_order_relaxed);
+            if ((nowMs - prevMs) < 200) return;
+        }
+        m_lastAntiOcclusionSyncMs.store(nowMs, std::memory_order_relaxed);
+        std::vector<HWND> windowHwnds;
+        {
+            std::lock_guard<std::mutex> lock(m_sessionsMutex);
+            for (const auto& a : m_activeStreams) {
+                if (a.isVideo && a.alive && a.alive->load() && a.windowHwnd) {
+                    windowHwnds.push_back(a.windowHwnd);
+                }
+            }
+        }
+        WindowAntiOcclusionManager::instance().reconcile(windowHwnds);
+    }
     std::mutex m_sessionsMutex;
     std::mutex m_audioExecMutex;
     mutable std::mutex m_clientExitMutex;

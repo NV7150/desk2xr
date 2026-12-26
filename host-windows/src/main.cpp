@@ -307,15 +307,18 @@ int main(int argc, char** argv) {
             // Construct singletons BEFORE registering std::atexit so C++ LIFO destruction runs AFTER atexit.
             (void)desk2xr::HostLogger::instance();
             (void)desk2xr::BlackoutCursorManager::instance();
+            (void)desk2xr::WindowAntiOcclusionManager::instance();
             (void)desk2xr::CrashGuardManager::instance();
 
             desk2xr::BlackoutCursorManager::recover_stale_blank_on_boot();
+            desk2xr::WindowAntiOcclusionManager::recover_stale_on_boot();
             desk2xr::ClearTypeGrayscaleGuard::recover_stale_on_boot();
             desk2xr::ScopedAudioEndpointSwitch::recover_stale_on_boot();
             std::atexit([]() {
                 desk2xr::CrashGuardManager::instance().signal_clean_shutdown();
                 desk2xr::BlackoutCursorManager::instance().set_physical_blackout_active(false);
                 desk2xr::BlackoutCursorManager::instance().set_blanked(false);
+                desk2xr::WindowAntiOcclusionManager::instance().restore_all();
                 desk2xr::ClearTypeGrayscaleGuard::recover_stale_on_boot();
                 desk2xr::ScopedAudioEndpointSwitch::recover_stale_on_boot();
             });
@@ -358,6 +361,7 @@ int main(int argc, char** argv) {
             desk2xr::CrashGuardManager::instance().signal_clean_shutdown();
             desk2xr::BlackoutCursorManager::instance().set_physical_blackout_active(false);
             desk2xr::BlackoutCursorManager::instance().set_blanked(false);
+            desk2xr::WindowAntiOcclusionManager::instance().restore_all();
             desk2xr::ClearTypeGrayscaleGuard::recover_stale_on_boot();
             desk2xr::ScopedAudioEndpointSwitch::recover_stale_on_boot();
             if (singletonMutex) {
