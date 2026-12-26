@@ -24,7 +24,8 @@ Instead of locking you inside an isolated Full Space environment, Desk2XR lets y
   <strong><a href="https://groups.google.com/g/desk2xr-testers">1. Join Tester Google Group</a></strong> &rarr;
   <strong><a href="https://play.google.com/apps/testing/com.k_root.desk2xr">2. Install on Google Play</a></strong> &middot;
   <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. Download Host (Windows .exe / macOS .dmg / Ubuntu .deb)</a></strong> &middot;
-  <a href="https://torch-katsuragi.github.io/desk2xr/beta/">35-Language Beta Guide</a>
+  <a href="https://torch-katsuragi.github.io/desk2xr/beta/">35-Language Beta Guide</a> &middot;
+  <strong><a href="https://discord.gg/ZeGF6suAHf">Discord (Oberg's Workbench)</a></strong>
 </p>
 
 <p align="center">
@@ -132,6 +133,12 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 - All video, audio, input, and clipboard traffic stays strictly between your own PC and Android XR device over your local network or USB cable.
 - Zero telemetry, zero cloud relay, zero analytics, and zero account registration.
 - See [PRIVACY.md](PRIVACY.md) for the full privacy policy.
+
+## Community & Feedback
+
+- Discord (English / Japanese): [Oberg's Workbench](https://discord.gg/ZeGF6suAHf) — impressions, setup help, bug reports, and ideas
+- GitHub Issues: [Torch-Katsuragi/desk2xr/issues](https://github.com/Torch-Katsuragi/desk2xr/issues)
+- Website: [sleeptree.jp/desk2xr](https://sleeptree.jp/desk2xr)
 
 ## Contributing & AI PR Policy
 

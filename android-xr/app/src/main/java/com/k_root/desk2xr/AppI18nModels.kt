@@ -86,6 +86,18 @@ class PerAppAudioSettingsStrings(
     val onlyOpenWindowsSummary: String = "Mutes background PC apps not open as App Windows while per-app spatial split is active",
 )
 
+class DiscordFeedbackStrings(
+    val joinDiscordBtn: String = "Join Discord (Oberg's Workbench)",
+    val joinDiscordSummary: String = "Share impressions, ask setup questions, or report bugs on Discord (EN / JA)",
+)
+
+internal val enDiscordFeedbackStrings = DiscordFeedbackStrings()
+
+internal val jaDiscordFeedbackStrings = DiscordFeedbackStrings(
+    joinDiscordBtn = "Discord コミュニティに参加 (Oberg's Workbench)",
+    joinDiscordSummary = "感想・セットアップ相談・バグ報告をお気軽にどうぞ（日本語・英語OK）",
+)
+
 class KeyboardPassthroughSettingsStrings(
     val autoSoftKbTitle: String = "Auto-Show XR Keyboard on Text Box Pinch",
     val autoSoftKbSummary: String = "Opens Android XR's built-in keyboard when pinching an editable text box on PC (mouse clicks do not trigger it)",

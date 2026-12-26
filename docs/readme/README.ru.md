@@ -130,6 +130,12 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 - Никакой телеметрии, облачных ретрансляторов, аналитики и регистрации аккаунтов.
 - Подробности в [PRIVACY.md](../../PRIVACY.md).
 
+## Сообщество и обратная связь
+
+- Discord (английский / японский): [Oberg's Workbench](https://discord.gg/ZeGF6suAHf) — впечатления, помощь с настройкой, отчёты об ошибках и идеи
+- GitHub Issues: [Torch-Katsuragi/desk2xr/issues](https://github.com/Torch-Katsuragi/desk2xr/issues)
+- Сайт: [sleeptree.jp/desk2xr](https://sleeptree.jp/desk2xr)
+
 ## Участие в разработке и политика ИИ-PR
 
 - Проект разрабатывается с использованием ИИ-агентов и приветствует проверенные качественные PR, созданные или дополненные с помощью ИИ.

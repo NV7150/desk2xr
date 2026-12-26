@@ -130,6 +130,12 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 - Keine Telemetrie, kein Cloud-Relay, keine Analysedienste und keine Kontoregistrierung.
 - Details finden Sie in [PRIVACY.md](../../PRIVACY.md).
 
+## Community & Feedback
+
+- Discord (Englisch / Japanisch): [Oberg's Workbench](https://discord.gg/ZeGF6suAHf) — Eindrücke, Einrichtungshilfe, Fehlerberichte und Ideen
+- GitHub Issues: [Torch-Katsuragi/desk2xr/issues](https://github.com/Torch-Katsuragi/desk2xr/issues)
+- Website: [sleeptree.jp/desk2xr](https://sleeptree.jp/desk2xr)
+
 ## Mitwirken & KI-PR-Richtlinie
 
 - Desk2XR wird mit Unterstützung von KI-Coding-Agenten entwickelt und begrüßt verifizierte, qualitativ hochwertige KI-gestützte PRs.

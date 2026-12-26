@@ -130,6 +130,12 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 - Zero telemetria, zero servidor em nuvem, zero analytics e sem cadastro de conta.
 - Veja [PRIVACY.md](../../PRIVACY.md).
 
+## Comunidade e feedback
+
+- Discord (inglês / japonês): [Oberg's Workbench](https://discord.gg/ZeGF6suAHf) — impressões, ajuda na configuração, bugs e ideias
+- GitHub Issues: [Torch-Katsuragi/desk2xr/issues](https://github.com/Torch-Katsuragi/desk2xr/issues)
+- Site: [sleeptree.jp/desk2xr](https://sleeptree.jp/desk2xr)
+
 ## Contribuições e política de PR por IA
 
 - O Desk2XR é desenvolvido com agentes de código IA e aceita PRs assistidos ou escritos por IA devidamente verificados.

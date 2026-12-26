@@ -24,7 +24,8 @@ Full Space に閉じこもらず、YouTube XR やブラウザなど他の Androi
   <strong><a href="https://groups.google.com/g/desk2xr-testers">1. テスター用 Google グループに参加</a></strong> &rarr;
   <strong><a href="https://play.google.com/apps/testing/com.k_root.desk2xr">2. Google Play からインストール</a></strong> &middot;
   <strong><a href="https://github.com/Torch-Katsuragi/desk2xr/releases/latest">3. ホストを取得 (Windows .exe / macOS .dmg / Ubuntu .deb)</a></strong> &middot;
-  <a href="https://torch-katsuragi.github.io/desk2xr/beta/">35言語ガイド</a>
+  <a href="https://torch-katsuragi.github.io/desk2xr/beta/">35言語ガイド</a> &middot;
+  <strong><a href="https://discord.gg/ZeGF6suAHf">Discord (感想・バグ報告)</a></strong>
 </p>
 
 <p align="center">
@@ -132,6 +133,12 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 - 映像・音声・入力・クリップボードデータはすべて、ローカルネットワークまたは USB ケーブル経由でユーザー自身の PC と Android XR デバイスの間でのみ直接通信されます。
 - 外部サーバーへのテレメトリ送信、音声録音データの保存・アップロード、アカウント登録は一切ありません。
 - 詳細は [PRIVACY.md](../../PRIVACY.md) を参照してください。
+
+## コミュニティ・フィードバック
+
+- Discord（日本語・英語 OK）: [Oberg's Workbench](https://discord.gg/ZeGF6suAHf) — 感想・セットアップ相談・バグ報告・アイデア
+- GitHub Issues: [Torch-Katsuragi/desk2xr/issues](https://github.com/Torch-Katsuragi/desk2xr/issues)
+- 製品ページ: [sleeptree.jp/desk2xr](https://sleeptree.jp/desk2xr)
 
 ## コントリビュート・PR 方針
 

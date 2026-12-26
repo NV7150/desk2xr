@@ -130,6 +130,12 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-PrivacyCheck.ps1
 - 無任何遙測蒐集、雲端中繼、分析追蹤或帳號註冊。
 - 詳見 [PRIVACY.md](../../PRIVACY.md)。
 
+## 社群與回饋
+
+- Discord（英文 / 日文）: [Oberg's Workbench](https://discord.gg/ZeGF6suAHf) — 使用心得、設定協助、錯誤回報與建議交流
+- GitHub Issues: [Torch-Katsuragi/desk2xr/issues](https://github.com/Torch-Katsuragi/desk2xr/issues)
+- 產品頁面: [sleeptree.jp/desk2xr](https://sleeptree.jp/desk2xr)
+
 ## 貢獻與 AI PR 方針
 
 - 本專案結合 AI 編碼代理開發，歡迎經過充分驗證的高品質 AI 輔助或撰寫 PR。

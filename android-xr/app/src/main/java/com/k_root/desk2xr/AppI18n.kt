@@ -127,6 +127,9 @@ object AppI18n {
     fun perAppAudioSettings(context: Context? = null): PerAppAudioSettingsStrings =
         if (resolvedCode(context) == "ja") jaPerAppAudioSettingsStrings else enPerAppAudioSettingsStrings
 
+    fun discordFeedbackSettings(context: Context? = null): DiscordFeedbackStrings =
+        if (resolvedCode(context) == "ja") jaDiscordFeedbackStrings else enDiscordFeedbackStrings
+
     fun s(context: Context? = null): AppStrings {
         val code = resolvedCode(context)
         return AppI18nTranslations.tables[code] ?: AppI18nTranslations.enStrings

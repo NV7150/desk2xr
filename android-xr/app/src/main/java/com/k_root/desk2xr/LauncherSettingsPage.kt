@@ -68,6 +68,7 @@ import com.k_root.desk2xr.LauncherActivity.Companion.FEEDBACK_FORM_EN_URL
 import com.k_root.desk2xr.LauncherActivity.Companion.FEEDBACK_EN_ENTRY_VERSION
 import com.k_root.desk2xr.LauncherActivity.Companion.FEEDBACK_EN_ENTRY_DEVICE
 import com.k_root.desk2xr.LauncherActivity.Companion.GITHUB_ISSUES_URL
+import com.k_root.desk2xr.LauncherActivity.Companion.DISCORD_INVITE_URL
 
 internal fun LauncherActivity.openAppSettings(initialCategoryId: String? = null) {
     closeAllMonitorSettings()
@@ -747,6 +748,13 @@ internal fun LauncherActivity.rebuildAppSettingsPage(
             val devInfo = buildFeedbackDeviceInfo()
             pane.addDescription(s.feedbackIntroDesc)
             pane.addSection(s.feedbackSecSend) {
+                val ds = AppI18n.discordFeedbackSettings(this@rebuildAppSettingsPage)
+                addActionRow(
+                    title = ds.joinDiscordBtn,
+                    summary = ds.joinDiscordSummary
+                ) {
+                    openExternalBrowserUrl(Uri.parse(DISCORD_INVITE_URL))
+                }
                 addActionRow(
                     title = s.feedbackOpenFormBtn,
                     summary = s.feedbackOpenFormSummary
