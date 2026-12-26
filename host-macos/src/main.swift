@@ -96,15 +96,59 @@ func runSelfTest() -> Int32 {
     }
     print("[PASS] Proto v2 AES-256-GCM (KDE1/KDE2/KUE2 + replay guard)")
 
-    // 7. KDK1 wire & HostUpdater semver test
+    // 7. KDK1 wire & HostUpdater semver / release JSON / SHA-256 / eligibility / codesign parser tests
     let kdkPkt = KdkWire.encodePacket(cmd: KdkWire.cmdCommitText, arg1: 0, payload: Data("hello".utf8))
     guard let kdkHdr = KdkWire.parseHeader(kdkPkt),
           kdkHdr.cmd == KdkWire.cmdCommitText, kdkHdr.payloadLen == 5,
           HostUpdater.isNewer("v0.4.0", than: "0.3.15"),
-          !HostUpdater.isNewer("v0.3.15", than: "0.3.15") else {
-        fputs("[FAIL] KDK1 / Updater semver test\n", stderr); exit(1)
+          !HostUpdater.isNewer("v0.3.15", than: "0.3.15"),
+          HostUpdater.sha256Hex(data: Data("abc".utf8)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          HostUpdater.isEligibleBundlePath("/Applications/Desk2XRHost.app"),
+          !HostUpdater.isEligibleBundlePath("/Volumes/Desk2XR Host/Desk2XRHost.app"),
+          !HostUpdater.isEligibleBundlePath("/private/var/folders/xx/T/AppTranslocation/ABC/d/Desk2XRHost.app") else {
+        fputs("[FAIL] KDK1 / Updater core tests\n", stderr); exit(1)
     }
-    print("[PASS] KDK1 wire & Updater semver")
+    let mockRelOk = Data("""
+    {"tag_name":"v0.5.0","html_url":"https://github.com/Torch-Katsuragi/desk2xr/releases/tag/v0.5.0","assets":[
+      {"name":"Desk2XRHost-macOS-v0.5.0-arm64.dmg","size":884806,"digest":"sha256:017F55E50B1556415ED7CA03C16F621E05FFF98183839050C0A5E8208F7E9522","browser_download_url":"https://github.com/Torch-Katsuragi/desk2xr/releases/download/v0.5.0/Desk2XRHost-macOS-v0.5.0-arm64.dmg"}
+    ]}
+    """.utf8)
+    let mockRelEvil = Data("""
+    {"tag_name":"v9.9.9","assets":[{"name":"Desk2XRHost-macOS-v9.9.9-arm64.dmg","size":1000,"digest":"sha256:017f55e50b1556415ed7ca03c16f621e05fff98183839050c0a5e8208f7e9522","browser_download_url":"https://evil.example/Desk2XRHost-macOS-v9.9.9-arm64.dmg"}]}
+    """.utf8)
+    let mockRelNoDigest = Data("""
+    {"tag_name":"v0.5.0","assets":[{"name":"Desk2XRHost-macOS-v0.5.0-arm64.dmg","size":884806,"browser_download_url":"https://github.com/Torch-Katsuragi/desk2xr/releases/download/v0.5.0/Desk2XRHost-macOS-v0.5.0-arm64.dmg"}]}
+    """.utf8)
+    let mockRelManual = Data("""
+    {"tag_name":"v0.5.0","body":"<!-- desk2xr-manual-update-only -->","assets":[{"name":"Desk2XRHost-macOS-v0.5.0-arm64.dmg","size":884806,"digest":"sha256:017f55e50b1556415ed7ca03c16f621e05fff98183839050c0a5e8208f7e9522","browser_download_url":"https://github.com/Torch-Katsuragi/desk2xr/releases/download/v0.5.0/Desk2XRHost-macOS-v0.5.0-arm64.dmg"}]}
+    """.utf8)
+    let mockRelOtherArch = Data("""
+    {"tag_name":"v0.5.0","assets":[{"name":"Desk2XRHost-macOS-v0.5.0-x86_64.dmg","size":884806,"digest":"sha256:017f55e50b1556415ed7ca03c16f621e05fff98183839050c0a5e8208f7e9522","browser_download_url":"https://github.com/Torch-Katsuragi/desk2xr/releases/download/v0.5.0/Desk2XRHost-macOS-v0.5.0-x86_64.dmg"}]}
+    """.utf8)
+    let parsedSigLocal = HostUpdater.parseCodesignInfo("Identifier=com.k-root.desk2xr.host\nAuthority=Desk2XR Local Dev\n")
+    let parsedSigAdhoc = HostUpdater.parseCodesignInfo("Identifier=com.k-root.desk2xr.host\nSignature=adhoc\n")
+    let sampleFindId = "  1) 4D6D0084C6528EBD562C6BA694C6412127C47971 \"Desk2XR Local Dev\" (CSSMERR_TP_NOT_TRUSTED)\n"
+    guard let rOk = HostUpdater.parseReleaseJson(mockRelOk, currentVersion: "0.4.1", hostArch: "arm64", canSelfUpdate: true),
+          rOk.updateAvailable, !rOk.manualUpdateRequired, rOk.expectedSize == 884806,
+          rOk.expectedSha256 == "017f55e50b1556415ed7ca03c16f621e05fff98183839050c0a5e8208f7e9522",
+          let rSame = HostUpdater.parseReleaseJson(mockRelOk, currentVersion: "0.5.0", hostArch: "arm64", canSelfUpdate: true),
+          !rSame.updateAvailable, rSame.state == "idle",
+          let rEvil = HostUpdater.parseReleaseJson(mockRelEvil, currentVersion: "0.4.1", hostArch: "arm64", canSelfUpdate: true),
+          rEvil.updateAvailable, rEvil.manualUpdateRequired, rEvil.downloadUrl.isEmpty,
+          let rNoDig = HostUpdater.parseReleaseJson(mockRelNoDigest, currentVersion: "0.4.1", hostArch: "arm64", canSelfUpdate: true),
+          rNoDig.updateAvailable, rNoDig.manualUpdateRequired,
+          let rMan = HostUpdater.parseReleaseJson(mockRelManual, currentVersion: "0.4.1", hostArch: "arm64", canSelfUpdate: true),
+          rMan.updateAvailable, rMan.manualUpdateRequired,
+          let rArch = HostUpdater.parseReleaseJson(mockRelOtherArch, currentVersion: "0.4.1", hostArch: "arm64", canSelfUpdate: true),
+          rArch.updateAvailable, rArch.manualUpdateRequired,
+          let rInelig = HostUpdater.parseReleaseJson(mockRelOk, currentVersion: "0.4.1", hostArch: "arm64", canSelfUpdate: false),
+          rInelig.updateAvailable, rInelig.manualUpdateRequired,
+          !parsedSigLocal.isAdHoc, parsedSigLocal.authority == "Desk2XR Local Dev",
+          parsedSigAdhoc.isAdHoc,
+          HostUpdater.parseIdentitySha1(from: sampleFindId, matchingAuthority: "Desk2XR Local Dev") == "4D6D0084C6528EBD562C6BA694C6412127C47971" else {
+        fputs("[FAIL] Updater release JSON / codesign parser tests\n", stderr); exit(1)
+    }
+    print("[PASS] KDK1 wire & Updater (semver, SHA-256, release JSON, eligibility, codesign)")
 
     // 8. HEVC Main10 capability & 1-frame hardware encode check
     if VideoStreamPipeline.supportsHevcMain10 {
@@ -310,7 +354,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         UsbBridgeManager.shared.start(tcpPort: server.tcpPort)
-        HostUpdater.shared.checkAsync()
+        HostUpdater.shared.customPortArg = server.tcpPort
+        HostUpdater.shared.onRequestShutdownForUpdate = {
+            DispatchQueue.main.async {
+                NSApp.terminate(nil)
+            }
+        }
+        HostUpdater.shared.startBackgroundChecker()
         setupStatusBar()
         let needsPerm = !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted()
         if forceWizardOnLaunch || needsPerm {
@@ -321,6 +371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        HostUpdater.shared.stop()
         UsbBridgeManager.shared.stop()
         server.stop()
     }
@@ -356,8 +407,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: HostI18n.t("show_qr"), action: #selector(showPairingQrWindow), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: HostI18n.isJapanese ? "権限セットアップ..." : "Permission Setup...", action: #selector(showPermissionWizard), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: HostI18n.t("open_log"), action: #selector(openLogFile), keyEquivalent: ""))
-        if upd.updateAvailable {
-            menu.addItem(NSMenuItem(title: "\(HostI18n.t("update_avail")) (v\(upd.latestVersion))", action: #selector(openReleasePage), keyEquivalent: ""))
+        if upd.state == "downloading" {
+            let txt = String(format: HostI18n.t("updating_fmt"), upd.progress)
+            let item = NSMenuItem(title: txt, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        } else if upd.state == "verifying" {
+            let item = NSMenuItem(title: HostI18n.t("update_verifying"), action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        } else if upd.state == "installing" {
+            let item = NSMenuItem(title: HostI18n.t("update_installing"), action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        } else if upd.updateAvailable {
+            if upd.manualUpdateRequired {
+                menu.addItem(NSMenuItem(title: "\(HostI18n.t("update_avail")) (v\(upd.latestVersion))", action: #selector(openReleasePage), keyEquivalent: ""))
+            } else {
+                menu.addItem(NSMenuItem(title: "\(HostI18n.t("update_now")) (v\(upd.latestVersion))", action: #selector(applyUpdateNow), keyEquivalent: ""))
+            }
         } else {
             menu.addItem(NSMenuItem(title: HostI18n.t("check_update"), action: #selector(checkForUpdates), keyEquivalent: ""))
         }
@@ -376,6 +444,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: HostI18n.t("quit"), action: #selector(quitApp), keyEquivalent: "q"))
     }
 
+    @objc private func applyUpdateNow() {
+        _ = HostUpdater.shared.startApplyUpdateAsync()
+    }
+
     @objc private func checkForUpdates() {
         DispatchQueue.global(qos: .userInitiated).async {
             let res = HostUpdater.shared.checkBlocking(timeoutSec: 5.0)
@@ -384,11 +456,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if res.updateAvailable {
                     alert.messageText = "\(HostI18n.t("update_avail")): v\(res.latestVersion)"
                     alert.informativeText = "Current: v\(res.currentVersion)"
-                    alert.addButton(withTitle: HostI18n.t("update_dl"))
-                    alert.addButton(withTitle: "OK")
-                    if alert.runModal() == .alertFirstButtonReturn {
-                        self.openReleasePage()
+                    if res.manualUpdateRequired {
+                        alert.addButton(withTitle: HostI18n.t("update_dl"))
+                        alert.addButton(withTitle: HostI18n.t("update_cancel"))
+                        if alert.runModal() == .alertFirstButtonReturn {
+                            self.openReleasePage()
+                        }
+                    } else {
+                        alert.addButton(withTitle: HostI18n.t("update_now"))
+                        alert.addButton(withTitle: HostI18n.t("update_dl"))
+                        alert.addButton(withTitle: HostI18n.t("update_cancel"))
+                        let choice = alert.runModal()
+                        if choice == .alertFirstButtonReturn {
+                            self.applyUpdateNow()
+                        } else if choice == .alertSecondButtonReturn {
+                            self.openReleasePage()
+                        }
                     }
+                } else if !res.error.isEmpty {
+                    alert.messageText = String(format: HostI18n.t("update_error_fmt"), res.error)
+                    alert.addButton(withTitle: "OK")
+                    alert.runModal()
                 } else {
                     alert.messageText = HostI18n.t("up_to_date")
                     alert.informativeText = "v\(res.currentVersion)"
@@ -529,6 +617,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 let args = CommandLine.arguments
+if args.contains("--apply-update-helper") {
+    exit(HostUpdater.runApplyUpdateHelper(args: args))
+}
 var mediaPortArg: UInt16 = 0
 if let idx = args.firstIndex(of: "--media-port"), idx + 1 < args.count, let mp = UInt16(args[idx + 1]) {
     mediaPortArg = mp

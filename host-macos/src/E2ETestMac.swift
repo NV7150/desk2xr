@@ -242,7 +242,18 @@ func runE2eTest() -> Int32 {
     let (helloCode, _, helloBody) = httpCall(port: hPort, method: "GET", path: "/api/info", maxBody: 64)
     let helloStr = String(decoding: helloBody, as: UTF8.self)
     let expCodec = VideoStreamPipeline.supportsHevcMain10 ? "hevc10" : "hevc"
-    let helloOk = (helloCode == 200 && helloStr.contains("\"recommended_codec\":\"\(expCodec)\""))
+    let helloOk = (helloCode == 200 &&
+                   helloStr.contains("\"recommended_codec\":\"\(expCodec)\"") &&
+                   helloStr.contains("\"update_state\":") &&
+                   helloStr.contains("\"host_arch\":"))
+    let (setupBadCode, _, _) = httpCall(
+        port: hPort,
+        method: "POST",
+        path: "/api/host/setup/action?token=\(testToken)",
+        body: Data("{\"action\":\"unknown_test\"}".utf8),
+        maxBody: 64
+    )
+    let setupActionOk = (setupBadCode == 400)
 
     let testSessKey: UInt64 = 0x2233445566778899
     let testTarget = UdpSessionTarget(
@@ -535,7 +546,7 @@ func runE2eTest() -> Int32 {
     ConfigStore.shared.removeEphemeralTestTokenForE2E(testToken)
 
     let ctrlOk = gotCtrlLine.get()
-    guard helloOk && inputLaneOk && mixOk && jpgOk && tsOk && wavOk && mcpOk && mp4Ok && ctrlOk else {
+    guard helloOk && setupActionOk && inputLaneOk && mixOk && jpgOk && tsOk && wavOk && mcpOk && mp4Ok && ctrlOk else {
         fputs("FAIL [E2ELiveHarness]: info=\(helloOk) input=\(inputLaneOk) mix=\(mixOk) jpg=\(jpgOk)(\(jpgRes.2.count)) ts=\(tsOk)(\(tsBytes.count)) wav=\(wavOk)(peak=\(maxAbsPcm)) mcp=\(mcpOk)[s=\(mcpStatActive) i=\(mcpSnapOk) a=\(mcpAudOk)](rms=\(mcpRms)) mp4=\(mp4Ok)(\(mp4Data.count)) ctrl=\(ctrlOk)\n", stderr)
         return 1
     }

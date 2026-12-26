@@ -41,13 +41,17 @@ DEB_ROOT="$DIST_DIR/deb-root"
 mkdir -p \
     "$DEB_ROOT/DEBIAN" \
     "$DEB_ROOT/usr/bin" \
+    "$DEB_ROOT/usr/lib/desk2xr" \
     "$DEB_ROOT/usr/lib/systemd/user" \
     "$DEB_ROOT/usr/lib/udev/rules.d" \
+    "$DEB_ROOT/usr/share/polkit-1/actions" \
     "$DEB_ROOT/usr/share/applications" \
     "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps" \
     "$DEB_ROOT/usr/share/doc/desk2xr-host"
 
 install -m 0755 "$BIN" "$DEB_ROOT/usr/bin/desk2xr-host"
+install -m 0755 packaging/apply-deb-update "$DEB_ROOT/usr/lib/desk2xr/apply-deb-update"
+install -m 0644 packaging/com.k-root.desk2xr.update.policy "$DEB_ROOT/usr/share/polkit-1/actions/com.k-root.desk2xr.update.policy"
 install -m 0644 packaging/desk2xr-host.service "$DEB_ROOT/usr/lib/systemd/user/desk2xr-host.service"
 install -m 0644 packaging/60-desk2xr.rules "$DEB_ROOT/usr/lib/udev/rules.d/60-desk2xr.rules"
 install -m 0644 packaging/desk2xr-host.desktop "$DEB_ROOT/usr/share/applications/desk2xr-host.desktop"

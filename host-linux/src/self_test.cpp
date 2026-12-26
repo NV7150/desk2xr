@@ -94,7 +94,7 @@ int runSelfTest() {
     }
     std::printf("PASS [dpi] pickBestSupportedScale(150, {1,2,3}) -> %.1fx\n", pickedScale);
 
-    // 4. Semver comparison for GitHub updater
+    // 4. GitHub updater (semver, OpenSSL SHA-256, release JSON parser, install mode matrix)
     if (!HostUpdater::isNewerSemver("v0.3.20", "0.3.19") ||
         !HostUpdater::isNewerSemver("1.0.0", "0.99.99") ||
         HostUpdater::isNewerSemver("0.3.19", "0.3.19") ||
@@ -102,7 +102,69 @@ int runSelfTest() {
         std::fprintf(stderr, "FAIL [updater]: semver comparison failed\n");
         return 1;
     }
-    std::printf("PASS [updater] semver comparison\n");
+    if (HostUpdater::sha256BytesHex("abc", 3) !=
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
+        std::fprintf(stderr, "FAIL [updater]: SHA-256 vector mismatch\n");
+        return 1;
+    }
+    const std::string mockRelOk = R"JSON({
+      "tag_name": "v0.5.0",
+      "html_url": "https://github.com/Torch-Katsuragi/desk2xr/releases/tag/v0.5.0",
+      "assets": [
+        {"name": "Desk2XRHost-Linux-x64.tar.gz", "size": 636438,
+         "digest": "sha256:B2A55BF5AEFD21C7BD884EDA834489BA373AD2B40A0CA34A80825EA020AAB49F",
+         "browser_download_url": "https://github.com/Torch-Katsuragi/desk2xr/releases/download/v0.5.0/Desk2XRHost-Linux-x64.tar.gz"},
+        {"name": "Desk2XRHost-Linux-arm64.deb", "size": 492504,
+         "digest": "sha256:61488f248489075e2dd1825f27cd901e28713ee66cdc69f318703ea487622710",
+         "browser_download_url": "https://github.com/Torch-Katsuragi/desk2xr/releases/download/v0.5.0/Desk2XRHost-Linux-arm64.deb"}
+      ]
+    })JSON";
+    const std::string mockRelEvil = R"JSON({
+      "tag_name": "v9.9.9",
+      "assets": [{"name": "Desk2XRHost-Linux-arm64.deb", "size": 1000,
+        "digest": "sha256:61488f248489075e2dd1825f27cd901e28713ee66cdc69f318703ea487622710",
+        "browser_download_url": "https://evil.example/Desk2XRHost-Linux-arm64.deb"}]
+    })JSON";
+    const std::string mockRelNoDigest = R"JSON({
+      "tag_name": "v0.5.0",
+      "assets": [{"name": "Desk2XRHost-Linux-arm64.deb", "size": 492504,
+        "browser_download_url": "https://github.com/Torch-Katsuragi/desk2xr/releases/download/v0.5.0/Desk2XRHost-Linux-arm64.deb"}]
+    })JSON";
+    const std::string mockRelManual = R"JSON({
+      "tag_name": "v0.5.0",
+      "body": "Notes <!-- desk2xr-manual-update-only -->",
+      "assets": [{"name": "Desk2XRHost-Linux-arm64.deb", "size": 492504,
+        "digest": "sha256:61488f248489075e2dd1825f27cd901e28713ee66cdc69f318703ea487622710",
+        "browser_download_url": "https://github.com/Torch-Katsuragi/desk2xr/releases/download/v0.5.0/Desk2XRHost-Linux-arm64.deb"}]
+    })JSON";
+    HostUpdateSnapshot uPort, uDeb, uSame, uEvil, uNoDig, uMan, uManMode;
+    bool uOk =
+        HostUpdater::parseReleaseJson(mockRelOk, "0.4.1", "x64", InstallMode::Portable, uPort) &&
+        uPort.updateAvailable && !uPort.manualUpdateRequired &&
+        uPort.assetName == "Desk2XRHost-Linux-x64.tar.gz" && uPort.expectedSize == 636438ULL &&
+        uPort.expectedSha256 == "b2a55bf5aefd21c7bd884eda834489ba373ad2b40a0ca34a80825ea020aab49f" &&
+        HostUpdater::parseReleaseJson(mockRelOk, "0.4.1", "arm64", InstallMode::DebPackage, uDeb) &&
+        uDeb.updateAvailable && !uDeb.manualUpdateRequired &&
+        uDeb.assetName == "Desk2XRHost-Linux-arm64.deb" &&
+        HostUpdater::parseReleaseJson(mockRelOk, "0.5.0", "arm64", InstallMode::DebPackage, uSame) &&
+        !uSame.updateAvailable && uSame.state == "idle" &&
+        HostUpdater::parseReleaseJson(mockRelEvil, "0.4.1", "arm64", InstallMode::DebPackage, uEvil) &&
+        uEvil.updateAvailable && uEvil.manualUpdateRequired && uEvil.downloadUrl.empty() &&
+        HostUpdater::parseReleaseJson(mockRelNoDigest, "0.4.1", "arm64", InstallMode::DebPackage, uNoDig) &&
+        uNoDig.updateAvailable && uNoDig.manualUpdateRequired &&
+        HostUpdater::parseReleaseJson(mockRelManual, "0.4.1", "arm64", InstallMode::DebPackage, uMan) &&
+        uMan.updateAvailable && uMan.manualUpdateRequired &&
+        HostUpdater::parseReleaseJson(mockRelOk, "0.4.1", "arm64", InstallMode::ManualOnly, uManMode) &&
+        uManMode.updateAvailable && uManMode.manualUpdateRequired &&
+        HostUpdater::detectInstallModeForPath("/tmp/bin/desk2xr-host", true, false, false, false, false) == InstallMode::Portable &&
+        HostUpdater::detectInstallModeForPath("/usr/bin/desk2xr-host", false, true, true, true, true) == InstallMode::DebPackage &&
+        HostUpdater::detectInstallModeForPath("/usr/bin/desk2xr-host", false, true, true, true, false) == InstallMode::ManualOnly &&
+        HostUpdater::detectInstallModeForPath("/usr/bin/desk2xr-host", false, true, false, true, true) == InstallMode::ManualOnly;
+    if (!uOk) {
+        std::fprintf(stderr, "FAIL [updater]: release JSON / install mode tests failed\n");
+        return 1;
+    }
+    std::printf("PASS [updater] semver, SHA-256, release JSON, and install mode matrix\n");
 
     // 5. Proto v1 & v2 AES-256-GCM + ReplayWindow1024
     const std::string tok = "0123456789abcdef0123456789abcdef";

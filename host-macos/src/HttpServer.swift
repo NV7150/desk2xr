@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Darwin
 import CoreGraphics
@@ -167,13 +168,10 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             let cfg = ConfigStore.shared.snapshot().config
             let addrs = getLocalIPv4Addresses()
             let recCodec = VideoStreamPipeline.supportsHevcMain10 ? "hevc10" : "hevc"
+            let upd = HostUpdater.shared.snapshot()
             let json = "{\"id\":\"\(jsonEscape(cfg.host_id))\"," +
                        "\"name\":\"\(jsonEscape(cfg.server_name))\"," +
-                       "\"version\":\"\(DESK2XR_HOST_VERSION)\"," +
-                       "\"update_available\":false,\"manual_update_required\":false," +
-                       "\"latest_version\":\"\(DESK2XR_HOST_VERSION)\"," +
-                       "\"state\":\"idle\",\"progress\":0,\"error\":\"\"," +
-                       "\"host_arch\":\"arm64\"," +
+                       upd.toJsonFields() + "," +
                        "\"port\":\(tcpPort)," +
                        "\"recommended_codec\":\"\(recCodec)\"," +
                        "\"usb_wired\":\(clientIp == "127.0.0.1" ? "true" : "false")," +
@@ -237,6 +235,35 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         if method == "POST" && path == "/api/host/update/check" {
             let upd = HostUpdater.shared.checkBlocking(timeoutSec: 4.5)
             sendHttpJson(fd: fd, status: 200, reason: "OK", json: "{\"ok\":true," + upd.toJsonFields() + "}")
+            return
+        }
+
+        if method == "POST" && path == "/api/host/update/apply" {
+            let started = HostUpdater.shared.startApplyUpdateAsync()
+            let upd = HostUpdater.shared.snapshot()
+            sendHttpJson(
+                fd: fd,
+                status: started ? 200 : 400,
+                reason: started ? "OK" : "Bad Request",
+                json: "{\"ok\":\(started ? "true" : "false")," + upd.toJsonFields() + "}"
+            )
+            return
+        }
+
+        if method == "POST" && path == "/api/host/setup/action" {
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            let action = (obj["action"] as? String) ?? ""
+            if action == "open_release_page" {
+                let relUrl = HostUpdater.shared.snapshot().releaseUrl
+                DispatchQueue.main.async {
+                    if let url = URL(string: relUrl) {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                sendHttpJson(fd: fd, status: 200, reason: "OK", json: "{\"ok\":true,\"action\":\"open_release_page\"}")
+                return
+            }
+            sendHttpJson(fd: fd, status: 400, reason: "Bad Request", json: "{\"ok\":false,\"error\":\"unknown_action\"}")
             return
         }
 
