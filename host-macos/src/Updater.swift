@@ -847,7 +847,25 @@ final class HostUpdater: @unchecked Sendable {
         setPhase("installing", progress: 100)
 
         let targetParent = (targetPath as NSString).deletingLastPathComponent
-        let stagedExe = stagedUrl.appendingPathComponent("Contents/MacOS/Desk2XRHost").path
+        let helperExeUrl = cacheDir.appendingPathComponent("desk2xr-updater-helper")
+        // Copy current known-good executable so --apply-update-helper always matches our flags
+        // regardless of the target release binary's CLI support.
+        guard let currentExeUrl = Bundle.main.executableURL else {
+            try? fm.removeItem(at: stagedUrl)
+            failUpdate("prepare_helper_failed")
+            return
+        }
+        do {
+            try? fm.removeItem(at: helperExeUrl)
+            try fm.copyItem(at: currentExeUrl, to: helperExeUrl)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperExeUrl.path)
+        } catch {
+            HostLogger.shared.err("[updater] Failed to copy helper executable: \(error.localizedDescription)")
+            try? fm.removeItem(at: stagedUrl)
+            failUpdate("prepare_helper_failed")
+            return
+        }
+        let helperExe = helperExeUrl.path
         let curPid = ProcessInfo.processInfo.processIdentifier
         let portArgs: [String] = (customPortArg != DESK2XR_DEFAULT_TCP_PORT) ? ["--port", String(customPortArg)] : []
 
@@ -855,7 +873,7 @@ final class HostUpdater: @unchecked Sendable {
         if writable {
             var helperArgs = ["--apply-update-helper", "--pid", String(curPid), "--target", targetPath, "--staged", stagedUrl.path]
             helperArgs.append(contentsOf: portArgs)
-            guard Self.spawnDetachedHelper(exePath: stagedExe, args: helperArgs) else {
+            guard Self.spawnDetachedHelper(exePath: helperExe, args: helperArgs) else {
                 failUpdate("spawn_helper_failed")
                 return
             }
@@ -869,24 +887,25 @@ final class HostUpdater: @unchecked Sendable {
                 do shell script quoted form of item 1 of argv & " --apply-update-helper --swap-only --target " & quoted form of item 2 of argv & " --staged " & quoted form of item 3 of argv with administrator privileges
             end run
             """
-            let osaRes = runSubprocess("/usr/bin/osascript", ["-e", appleScript, stagedExe, targetPath, stagedUrl.path], timeoutSec: 120.0)
+            let osaRes = runSubprocess("/usr/bin/osascript", ["-e", appleScript, helperExe, targetPath, stagedUrl.path], timeoutSec: 120.0)
             if osaRes.exitCode != 0 {
                 let errTxt = osaRes.stderrString
                 if errTxt.contains("-128") || errTxt.lowercased().contains("user canceled") {
                     HostLogger.shared.info("[updater] User cancelled macOS admin prompt")
                     try? fm.removeItem(at: stagedUrl)
+                    try? fm.removeItem(at: helperExeUrl)
                     setPhase("available", progress: 0, error: "uac_cancelled")
                     return
                 }
                 HostLogger.shared.err("[updater] Elevated swap failed: \(errTxt)")
                 try? fm.removeItem(at: stagedUrl)
+                try? fm.removeItem(at: helperExeUrl)
                 failUpdate("elevation_failed")
                 return
             }
-            let targetExe = (targetPath as NSString).appendingPathComponent("Contents/MacOS/Desk2XRHost")
             var helperArgs = ["--apply-update-helper", "--relaunch-only", "--pid", String(curPid), "--target", targetPath]
             helperArgs.append(contentsOf: portArgs)
-            guard Self.spawnDetachedHelper(exePath: targetExe, args: helperArgs) else {
+            guard Self.spawnDetachedHelper(exePath: helperExe, args: helperArgs) else {
                 failUpdate("spawn_relaunch_failed")
                 return
             }
