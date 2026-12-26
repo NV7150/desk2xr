@@ -68,9 +68,18 @@ final class PermissionWizardController: NSObject, NSWindowDelegate {
         title.frame = NSRect(x: 28, y: 368, width: 464, height: 30)
         root.addSubview(title)
 
-        let sub = NSTextField(wrappingLabelWithString: ja
-            ? "Android XR へ画面を配信し、操作を受け付けるために以下の 2 つの権限を ON にしてください。ボタンで設定を開き、Desk2XRHost のスイッチを ON にするだけです。"
-            : "Enable the two macOS permissions below so Desk2XR can stream your screen and receive input. Click Open Settings and toggle Desk2XRHost ON.")
+        let postAdhocUpdate = FileManager.default.fileExists(atPath: HostUpdater.postUpdateAdhocFlagUrl.path)
+        let subText: String
+        if postAdhocUpdate {
+            subText = ja
+                ? "アップデート後の再許可が必要です。スイッチが ON のまま動かない場合は、システム設定で「−」で一度削除してから再追加してください。"
+                : "Re-grant permissions after update. If toggles look ON but access is blocked, remove Desk2XRHost with '-' in System Settings and add it again."
+        } else {
+            subText = ja
+                ? "Android XR へ画面を配信し、操作を受け付けるために以下の 2 つの権限を ON にしてください。ボタンで設定を開き、Desk2XRHost のスイッチを ON にするだけです。"
+                : "Enable the two macOS permissions below so Desk2XR can stream your screen and receive input. Click Open Settings and toggle Desk2XRHost ON."
+        }
+        let sub = NSTextField(wrappingLabelWithString: subText)
         sub.font = NSFont.systemFont(ofSize: 12.5)
         sub.textColor = NSColor(white: 0.78, alpha: 1.0)
         sub.frame = NSRect(x: 28, y: 316, width: 464, height: 44)
@@ -177,6 +186,7 @@ final class PermissionWizardController: NSObject, NSWindowDelegate {
 
         if scOk && axOk && !autoTransitioned {
             autoTransitioned = true
+            try? FileManager.default.removeItem(at: HostUpdater.postUpdateAdhocFlagUrl)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                 self?.finishAndShowQr()
             }
