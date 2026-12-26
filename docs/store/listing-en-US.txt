@@ -13,16 +13,16 @@ Connectivity (Wi-Fi, Tailscale & USB Wired):
 - USB Wired: Automatic adb reverse bridge (ultra-low latency, works even without Wi-Fi) with no separate ADB install required on Windows.
 - Seamless Handover: Plug or unplug USB mid-session without closing your floating windows.
 
-Key Features (v0.4.1):
-- Home Space Coexistence + Optional Full Space Cockpit: Keep PC screens alongside native XR apps, or toggle into Full Space with two-layer presets, 6DoF group movement, follow mode, and smoothed head-turn passthrough (12.5% max transparency, 1.0s hold).
-- App Window Mode & Unified Taskbar: Browse pinned taskbar apps and running PC windows in one clean icon grid with multi-window badges and interactive hover thumbnails (close apps directly with x). Long-press or right-click for native Windows Jump Lists, plus Start/Search/Quick Settings flyouts, temporary UAC/Lock windows, work-area (rcWork) auto-clamp, and on-demand GPU overlays for context menus and dropdowns.
+Key Features (v0.4.2):
+- Home Space Coexistence + Optional Full Space Cockpit: Keep PC screens alongside native XR apps, or toggle into Full Space with two-layer presets, customizable palm gesture bar, Spatial Pose v2, hand-tracking auto-recovery, XR preset menu, 6DoF group movement, follow mode, and smoothed head-turn passthrough (12.5% max transparency, 1.0s hold).
+- App Window Mode, Unified Taskbar & Anti-Occlusion: Browse pinned apps and running windows with hover thumbnails (close with x), native Jump Lists, Start/Search/Quick Settings flyouts, temporary UAC/Lock windows, on-demand GPU overlays for context menus/dropdowns, background browser/Electron/Firefox video anti-occlusion, notification relay, BT keyboard grab, Win11 IME candidate overlay, and rcWork auto-clamp.
 - Multi-OS Spatial KVM: Steer Windows 11, macOS, Ubuntu Linux, and native XR apps from one keyboard and mouse with two-way text, image, and file copy-paste.
-- AV1 & 10-bit HEVC Low-Latency Streaming: Hardware-accelerated NVENC / Media Foundation / VideoToolbox encoding with live codec switching and pure-black SDR rendering for optical see-through displays.
+- AV1 & 10-bit HEVC Low-Latency Streaming: Hardware-accelerated NVENC / Media Foundation / VideoToolbox encoding, 0 Mbps idle keepalive, off-view FPS capping, live codec switching, and pure-black SDR rendering for optical see-through displays.
 - Virtual Displays (MttVDD) & AR-Only Mode: Create up to 4 virtual screens, reshape live aspect ratios (including ultrawide and portrait), and rearrange layouts via drag-and-drop.
-- Bluetooth Gamepad & Two-Way Audio: Forward Bluetooth controllers as Xbox 360 gamepads (ViGEmBus), stream driverless PC audio with volume boost, and forward your XR mic.
+- Bluetooth Gamepad & Spatial Two-Way Audio: Forward Bluetooth controllers as Xbox 360 gamepads (ViGEmBus), stream end-to-end 48kHz float32 PC audio with per-app spatial audio routing (KDA2), and forward your XR mic.
 - AURA View -> PC, Virtual Camera & 3-Ch Audio Mixer: Preview, record lossless MP4 (F9), or send your XR view straight to OBS, Discord, Zoom, or YouTube Studio.
 - 3-OS Remote Lock PC & Safety Auto-Lock: Lock connected workstations from XR, with automatic lock on unexpected disconnects when physical screens are hidden.
-- 35-Language UI & One-Tap Host Updates: Local-only traffic, zero telemetry, zero accounts.
+- 35-Language UI & 3-OS One-Tap Host Updates: Verified SHA-256 self-updates for Windows, macOS, and Ubuntu/Linux. Local-only traffic, zero telemetry, zero accounts.
 
 Open Source & Support:
 - GitHub (GPL-3.0-or-later): https://github.com/Torch-Katsuragi/desk2xr

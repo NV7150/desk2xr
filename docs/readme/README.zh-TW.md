@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="../assets/demo.gif" alt="Desk2XR v0.4.1 示範（XREAL AURA）：整合工作列懸停縮圖、Windows 應用程式視窗即時縮放、Krita 繪圖與 Windows 11/macOS/Ubuntu Linux 空間座艙" width="100%">
+  <img src="../assets/demo.gif" alt="Desk2XR v0.4.2 示範（XREAL AURA）：整合工作列懸停縮圖、Windows 應用程式視窗即時縮放、Krita 繪圖與 Windows 11/macOS/Ubuntu Linux 空間座艙" width="100%">
 </p>
 <details>
 <summary>Language</summary>
@@ -24,7 +24,7 @@
 不必受限於封閉的 Full Space 環境，Desk2XR 讓您將 Windows 實體螢幕、虛擬顯示器與單一應用程式視窗，與 YouTube XR、瀏覽器和其他 Android XR App 並排顯示。
 
 <p align="center">
-  <img src="../assets/fullspace-appwindows.jpg" alt="Desk2XR v0.4.1：在 XREAL AURA 中將 Krita 應用程式視窗與整合工作列、Chrome 及 macOS 並列懸浮" width="100%">
+  <img src="../assets/fullspace-appwindows.jpg" alt="Desk2XR v0.4.2：在 XREAL AURA 中將 Krita 應用程式視窗與整合工作列、Chrome 及 macOS 並列懸浮" width="100%">
 </p>
 <p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="在 XREAL AURA Home Space 中與原生 YouTube XR 同框執行多個 Windows 實體與虛擬螢幕的 Desk2XR" width="100%">
@@ -71,10 +71,10 @@ Google Play 封閉測試（`Alpha`）採**自助即時加入**，無需等待開
 - **UAC 與安全桌面支援**：可選安裝 `Desk2XRHostService`，直接檢視並操作 Windows 系統管理員權限提示視窗
 - **免驅動程式雙向音訊**：透過 Windows 11 Process Loopback 無需額外虛擬音效卡即可於 XR 低延遲播放 PC 音訊（支援軟限幅音量增益與 PC 自動靜音），並將 XR 麥克風回傳給 PC
 - **即時 `AURA畫面→PC` 串流、虛擬攝影機與 3 聲道混音器**：無需開發者模式，直接在標準 `MediaProjection` 視窗中選擇全螢幕或單一應用程式並串流至 Windows 專用 GPU 預覽視窗。支援無重編碼 MP4 + AAC 錄影（`F9` → `Videos\Desk2XR`）、OBS / Discord / Zoom / Chrome / YouTube Studio 直接選用的 Windows 11 虛擬攝影機（`Desk2XR AURA Camera`）、專用 `Desk2XR Broadcast Mic`、`Spout2` 輸出、附即時 VU 錶的 3 聲道視覺化混音器（含防回音合併其他連線 PC/Mac 音訊的 `AURA 應用`、`AURA 麥克風`、`PC 聲音`），並自動同步串流端 AURA 的介面語言
-- **自 XR 端一鍵更新 Windows 主機 & 35 種語言**：可在 XR 主畫面偵測新版並經 SHA-256 驗證後一鍵更新與自動重連；雙欄 Android 風格設定支援 35 種語言與內建意見回饋表單
-- **可選 Full Space 空間座艙（`v0.4.1`）**：預設維持 Home Space 並存體驗，可按需切換至具備平滑轉頭透視（最大 12.5% 透明度、停止後保留 1.0 秒）、雙層配置預設、6DoF 整體移動、跟隨模式與焦點連動 PC 分頁切換的 Full Space 模式
-- **App Window 模式、整合工作列與通用彈出疊加層（`v0.4.1`）**：將釘選應用程式與執行中視窗整合於附多視窗徽章與可互動懸停縮圖（`×` 關閉）的圖示格線；長按或右鍵可開啟原生跳躍清單卡片選單，並透過隨選 GPU 疊加層顯示右鍵選單/下拉式選單（`#32768`、Chromium/Electron、Qt、WinUI3、WebView2），支援工作區（`rcWork`）自動限制與拖曳回彈、`AURA View` 自身視窗串流、開始/搜尋/快速設定以及 UAC/鎖定暫時視窗
-- **三系統遠端鎖定與斷線安全自動鎖定（`v0.4.1`）**：可由 XR 控制中心直接鎖定 Windows / macOS / Ubuntu Linux；在 AR 專用或實體螢幕關閉狀態下意外斷線恢復畫面時會自動鎖定
+- **自 XR 端一鍵更新 3 OS 主機 & 35 種語言（`v0.4.2`）**：可於 XR 主畫面偵測 Windows、macOS（本機憑證重簽保留 TCC 權限）與 Ubuntu/Linux（可攜式替換與 `.deb` Polkit 輔助程式）更新，經 SHA-256 驗證後一鍵更新與自動重連；雙欄設定支援 35 種語言與意見回饋表單
+- **可選 Full Space 空間座艙（`v0.4.2`）**：預設維持 Home Space 並存體驗，按需切換至平滑轉頭透視（最大 12.5%、1.0 秒保留）、自訂副手掌心手勢列、Spatial Pose v2、恢復時手部追蹤自動重連、XR 預設選單、雙層配置預設、6DoF 整體移動、跟隨模式與焦點連動 PC 分頁切換
+- **App Window 模式、整合工作列、防遮蔽與 IME 候選疊加（`v0.4.2`）**：整合釘選程式與執行中視窗（多視窗徽章與可關閉縮圖）、原生跳躍清單、隨選 GPU 彈出疊加層（`#32768`、Chromium/Electron、Qt、WinUI3、WebView2）、動態防遮蔽維持背景瀏覽器/Electron/Firefox 影片流暢播放、0 Mbps 閒置保活、視野外限幀、零拷貝借用與奇數尺寸 1:1 裁切、通知轉送、藍牙鍵盤擷取、XR 軟鍵盤、Win11 IME 候選框疊加、`rcWork` 限制、`AURA View` 串流、開始/搜尋/快速設定與 UAC/鎖定暫時視窗，並支援 48kHz `float32` 與應用別空間音訊（`KDA2`）
+- **三系統遠端鎖定與斷線安全自動鎖定（`v0.4.2`）**：可由 XR 控制中心直接鎖定 Windows / macOS / Ubuntu Linux；在 AR 專用或實體螢幕關閉狀態下意外斷線恢復畫面時會自動鎖定
 
 ## 配置範例：多 PC 空間 KVM
 

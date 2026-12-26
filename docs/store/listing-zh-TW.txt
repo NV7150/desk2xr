@@ -13,7 +13,7 @@ https://github.com/Torch-Katsuragi/desk2xr/releases/latest
 - USB 有線：自動建立 adb reverse 有線橋接（超低延遲、無 Wi-Fi 環境也能運作，無須另裝 ADB）。
 - 無縫切換：使用中插拔 USB 連接線不會關閉現有視窗。
 
-主要功能（v0.4.1）：
+主要功能（v0.4.2）：
 - Home Space 並存與可選 Full Space 座艙：支援雙層配置預設、6DoF 整體移動、跟隨模式與平滑轉頭透視（最大 12.5% 透明度，停止後保留 1.0 秒）。
 - App Window 模式與整合工作列：於單一圖示格線顯示釘選程式與執行中視窗，附多視窗徽章與可互動懸停縮圖（點 × 關閉）。長按或右鍵可開啟原生跳躍清單，並支援開始/搜尋/快速設定浮窗、UAC/鎖定暫時視窗、右鍵選單與下拉式選單隨選 GPU 疊加層，以及工作區（rcWork）自動邊界限制。
 - 三系統空間 KVM：一組鍵鼠無縫操控 Windows、macOS、Ubuntu 與原生 XR 應用程式，支援跨系統複製貼上文字、圖片與檔案。
@@ -22,7 +22,8 @@ https://github.com/Torch-Katsuragi/desk2xr/releases/latest
 - 藍牙手把與雙向音訊：透過 ViGEmBus 轉發為 Xbox 360 控制器，免驅動 PC 音訊串流與 XR 麥克風轉送。
 - AURA 畫面→PC：虛擬攝影機、專用麥克風、3 聲道即時混音器與 F9 無損 MP4 錄影，直連 OBS/Discord/Zoom。
 - 三系統遠端鎖定與斷線自動鎖定：實體螢幕關閉狀態下意外斷線恢復畫面時會自動鎖定電腦。
-- 35 種語言介面與一鍵更新主機：全程區網/本機傳輸，零遙測、無須註冊帳號。
+- 35 種語言介面與 3 OS 一鍵更新：Windows、macOS、Ubuntu/Linux 經 SHA-256 驗證自動更新。區網/本機傳輸，零遙測、無須註冊帳號。
+- 支援應用別空間音訊（KDA2、48kHz float32）、掌心手勢列、通知轉送、Win11 IME 候選疊加與背景瀏覽器影片防遮蔽維持。
 
 GitHub（GPL-3.0-or-later）：https://github.com/Torch-Katsuragi/desk2xr
 下載：https://github.com/Torch-Katsuragi/desk2xr/releases/latest

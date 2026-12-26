@@ -13,7 +13,7 @@ Conectividad (Wi-Fi, Tailscale y USB):
 - Cable USB: Puente adb reverse automático (latencia ultrabaja, funciona sin Wi-Fi y sin instalar ADB aparte).
 - Cambio fluido: Conecta o desconecta el USB sin cerrar tus ventanas abiertas.
 
-Funciones principales (v0.4.1):
+Funciones principales (v0.4.2):
 - Home Space + cabina Full Space opcional: Presets de 2 niveles, movimiento 6DoF en grupo, modo seguimiento y transparencia suavizada al girar la cabeza (máx. 12,5%, espera de 1,0 s).
 - Modo App Window y barra unificada: Apps ancladas y ventanas activas con insignias multiventana y miniaturas interactivas (× para cerrar). Pulsación larga o clic derecho para Jump Lists nativas, Inicio/Búsqueda/Ajustes rápidos, ventanas temporales de UAC/bloqueo, superposición GPU para menús contextuales/desplegables y ajuste automático a rcWork.
 - KVM espacial 3 OS: Controla Windows, macOS, Ubuntu Linux y apps XR con un solo teclado y ratón, copiando y pegando texto, imágenes y archivos entre sistemas.
@@ -22,7 +22,8 @@ Funciones principales (v0.4.1):
 - Mando Bluetooth y audio bidireccional: Control Xbox 360 vía ViGEmBus, audio PC sin drivers y envío de micrófono XR.
 - AURA View -> PC: Cámara virtual, micrófono dedicado, mezclador de 3 canales y grabación MP4 (F9) para OBS, Discord y Zoom.
 - Lock PC remoto y autobloqueo: Bloquea tus PCs desde XR; si se desconecta en modo AR-Only se bloquea automáticamente.
-- 35 idiomas y actualización en un toque: Tráfico solo local, sin telemetría ni cuentas.
+- 35 idiomas y actualizaciones 3 OS: Windows, macOS y Ubuntu/Linux con verificación SHA-256. Tráfico local, sin telemetría ni cuentas.
+- Audio espacial por app (KDA2, float32 48 kHz), barra de gestos de palma, avisos de Windows, overlay IME Win11 y vídeo de navegador anti-oclusión.
 
 GitHub (GPL-3.0-or-later): https://github.com/Torch-Katsuragi/desk2xr
 Descargas: https://github.com/Torch-Katsuragi/desk2xr/releases/latest

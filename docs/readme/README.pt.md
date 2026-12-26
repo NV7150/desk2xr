@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="../assets/demo.gif" alt="Demonstração Desk2XR v0.4.1 no XREAL AURA: barra de tarefas unificada com miniaturas, janelas Windows flutuantes com redimensionamento ao vivo, desenho no Krita e cockpit com Windows 11, macOS e Ubuntu Linux" width="100%">
+  <img src="../assets/demo.gif" alt="Demonstração Desk2XR v0.4.2 no XREAL AURA: barra de tarefas unificada com miniaturas, janelas Windows flutuantes com redimensionamento ao vivo, desenho no Krita e cockpit com Windows 11, macOS e Ubuntu Linux" width="100%">
 </p>
 <details>
 <summary>Language</summary>
@@ -24,7 +24,7 @@ Um sistema de streaming multimonitor e multijanela de baixa latência de PCs Win
 Em vez de prendê-lo em um Full Space isolado, o Desk2XR permite posicionar monitores físicos, monitores virtuais e janelas individuais do Windows lado a lado com o YouTube XR, navegadores e outros aplicativos Android XR.
 
 <p align="center">
-  <img src="../assets/fullspace-appwindows.jpg" alt="Desk2XR v0.4.1: janela flutuante do Krita ao lado do hub, Chrome e macOS no XREAL AURA" width="100%">
+  <img src="../assets/fullspace-appwindows.jpg" alt="Desk2XR v0.4.2: janela flutuante do Krita ao lado do hub, Chrome e macOS no XREAL AURA" width="100%">
 </p>
 <p align="center">
   <img src="../assets/homespace-multimonitor.jpg" alt="Desk2XR executando vários monitores do Windows ao lado do YouTube XR no XREAL AURA Home Space" width="100%">
@@ -71,10 +71,10 @@ O Beta Fechado no Google Play (`Alpha`) tem **acesso imediato por autoinscriçã
 - **Suporte a UAC e área segura**: Serviço opcional `Desk2XRHostService` para visualizar e interagir com prompts de administrador do Windows
 - **Áudio bidirecional sem driver extra**: Áudio do PC no XR via Windows 11 Process Loopback sem drivers virtuais (com limiter e mudo automático no PC) + microfone XR para o PC
 - **Prévia reversa `AURA View -> PC`, câmera virtual e mixer de 3 canais**: Transmita todo o espaço 3D ou um único app 2D (escolhido no diálogo padrão do `MediaProjection`, sem modo desenvolvedor) para uma janela GPU dedicada no Windows com gravação MP4+AAC sem recodificação (`F9` -> `Videos\Desk2XR`), câmera virtual do Windows 11 (`Desk2XR AURA Camera`), `Desk2XR Broadcast Mic` dedicado, saída `Spout2` para OBS / Discord / Zoom / Chrome / YouTube Studio, mixer visual de 3 canais com medidores VU ao vivo (`AURA App` incluindo áudio de outros PCs/Macs sem eco, `AURA Mic`, `PC Sound`) e sincronização automática de idioma com o headset
-- **Atualização remota do Host em 1 toque e 35 idiomas**: Detecte atualizações do host pela tela inicial do XR com verificação SHA-256, instalação e reconexão automática; ajustes em dois painéis em 35 idiomas e feedback integrado
-- **Cockpit espacial Full Space opcional (`v0.4.1`)**: Mantendo o Home Space como padrão, alterne para o modo Full Space com transparência suavizada ao girar a cabeça (máx. 12,5%, espera de 1,0 s), predefinições de 2 camadas, movimento 6DoF em grupo, modo seguir e troca de aba pelo foco
-- **Modo App Window, barra unificada e sobreposição de menus (`v0.4.1`)**: Reúne apps fixados e janelas ativas com selos multijanela e miniaturas interativas (`×` fechar). Toque longo ou clique direito abre Jump Lists nativas; sobreposição GPU sob demanda exibe menus de contexto e listas suspensas (`#32768`, Chromium/Electron, Qt, WinUI3, WebView2), limite em `rcWork`, captura de `AURA View`, Iniciar/Pesquisar/Configurações rápidas e janela temporária de UAC/bloqueio
-- **Bloqueio remoto `Lock PC` nos 3 OS e autobloqueio ao desconectar (`v0.4.1`)**: Bloqueie PCs Windows, macOS e Ubuntu Linux pelo hub XR; se a conexão cair inesperadamente no modo AR-Only ou tela escura, a sessão é bloqueada automaticamente ao restaurar os monitores físicos
+- **Atualização remota 3 OS em 1 toque e 35 idiomas (`v0.4.2`)**: Detecte, verifique (SHA-256) e instale atualizações para Windows, macOS (reassinatura local preservando TCC) e Ubuntu/Linux (troca portátil e assistente Polkit `.deb`) pela tela inicial do XR com reconexão automática; ajustes em 35 idiomas
+- **Cockpit espacial Full Space opcional (`v0.4.2`)**: Transparência suavizada ao girar a cabeça (máx. 12,5%, 1,0 s), barra de gestos na palma personalizável, Spatial Pose v2, recuperação de rastreamento das mãos OpenXR, menu de predefinições XR, predefinições de 2 camadas, movimento 6DoF em grupo, modo seguir e troca de aba pelo foco
+- **Modo App Window, anti-oclusão, áudio espacial e overlay IME (`v0.4.2`)**: Barra unificada (selos, miniaturas `×`, Jump Lists), sobreposição GPU de menus, anti-oclusão dinâmica para vídeos em navegador/Electron/Firefox em segundo plano, ociosidade 0 Mbps, limite FPS fora de visão, empréstimo zero-copy e corte 1:1, áudio espacial por janela (`KDA2`, `float32` 48 kHz), notificações do Windows, captura de teclado BT, teclado virtual XR, candidatos IME Win11, `rcWork`, captura `AURA View` e janela temporária UAC/bloqueio
+- **Bloqueio remoto `Lock PC` nos 3 OS e autobloqueio ao desconectar (`v0.4.2`)**: Bloqueie PCs Windows, macOS e Ubuntu Linux pelo hub XR; se a conexão cair inesperadamente no modo AR-Only ou tela escura, a sessão é bloqueada automaticamente ao restaurar os monitores físicos
 
 ## Exemplo de configuração: KVM espacial multi-PC
 
