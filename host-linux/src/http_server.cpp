@@ -164,16 +164,6 @@ std::string extractToken(const std::unordered_map<std::string, std::string>& hea
     return "";
 }
 
-std::string hostArchStr() {
-#if defined(__aarch64__)
-    return "arm64";
-#elif defined(__x86_64__)
-    return "x64";
-#else
-    return "linux";
-#endif
-}
-
 bool spawnDetached(const std::vector<std::string>& args) {
     if (args.empty()) return false;
     pid_t pid = ::fork();

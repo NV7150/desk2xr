@@ -394,8 +394,6 @@ bool copyFileFsyncMode(const std::string& src, const std::string& dst, mode_t mo
 }
 
 bool isRunningUnderSystemdUser() {
-    const char* inv = std::getenv("INVOCATION_ID");
-    if (!inv || !*inv) return false;
     return runCommandWait({"systemctl", "--user", "is-active", "--quiet", "desk2xr-host.service"}) == 0;
 }
 
