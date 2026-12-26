@@ -428,7 +428,7 @@ bool Desk2XRHttpServer::start(uint16_t preferredPort) {
     });
     clip.start();
 
-    HostUpdater::shared().checkAsync();
+    HostUpdater::shared().startBackgroundChecker();
 
     auto snap = ConfigStore::shared().snapshot();
     auto addrs = getLocalIPv4Addresses();
@@ -459,6 +459,7 @@ void Desk2XRHttpServer::stop() {
         discovery_->stop();
         discovery_.reset();
     }
+    HostUpdater::shared().stop();
     ClipboardSyncManager::shared().stop();
     stopAllStreams();
     LinuxGamepadController::shared().unplugAll();
@@ -563,10 +564,8 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
         auto addrs = getLocalIPv4Addresses();
         auto upd = HostUpdater::shared().snapshot();
         std::string json = "{\"id\":\"" + jsonEscape(cfg.host_id) + "\","
-                           "\"name\":\"" + jsonEscape(cfg.server_name) + "\","
-                           "\"version\":\"" + std::string(DESK2XR_HOST_VERSION) + "\"," +
+                           "\"name\":\"" + jsonEscape(cfg.server_name) + "\"," +
                            upd.toJsonFields() + ","
-                           "\"host_arch\":\"" + hostArchStr() + "\","
                            "\"port\":" + std::to_string(tcpPort_) + ","
                            "\"recommended_codec\":\"" + std::string(VideoStreamPipeline::recommendedCodec()) + "\","
                            "\"usb_wired\":" + std::string(clientIp == "127.0.0.1" ? "true" : "false") + ","
@@ -649,12 +648,10 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
     }
 
     if (method == "POST" && path == "/api/host/update/apply") {
+        bool started = HostUpdater::shared().startApplyUpdateAsync();
         auto upd = HostUpdater::shared().snapshot();
-        std::string json = "{\"ok\":false,\"error\":\"manual_update_required\","
-                           "\"manual_update_required\":true,"
-                           "\"release_url\":\"" + jsonEscape(upd.releaseUrl) + "\"," +
-                           upd.toJsonFields() + "}";
-        sendHttpJson(fd, 200, "OK", json);
+        sendHttpJson(fd, started ? 200 : 400, started ? "OK" : "Bad Request",
+                     std::string("{\"ok\":") + (started ? "true," : "false,") + upd.toJsonFields() + "}");
         return;
     }
 

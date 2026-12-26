@@ -88,9 +88,11 @@ import gi
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gtk, Gdk
 
-host_name, addr, pin, ver, qr_size_s, qr_bits, is_ja_s, log_path = sys.argv[1:9]
+host_name, addr, pin, ver, qr_size_s, qr_bits, is_ja_s, log_path, upd_avail_s, upd_ver, upd_manual_s, upd_url, exe_path = sys.argv[1:14]
 qr_size = int(qr_size_s)
 is_ja = (is_ja_s == '1')
+upd_avail = (upd_avail_s == '1')
+upd_manual = (upd_manual_s == '1')
 
 CSS = b"""
 window { background-color: #161920; color: #F0F3F8; }
@@ -191,6 +193,21 @@ def on_activate(app):
     auto_chk.set_halign(Gtk.Align.CENTER)
     box.append(auto_chk)
 
+    if upd_avail:
+        lbl_txt = (tr(f"Open Release (v{upd_ver})", f"リリースを開く (v{upd_ver})")
+                   if upd_manual else
+                   tr(f"Update to v{upd_ver}", f"v{upd_ver} へアップデート"))
+        upd_btn = Gtk.Button(label=lbl_txt)
+        def on_upd(btn):
+            if upd_manual:
+                subprocess.Popen(["xdg-open", upd_url])
+            else:
+                btn.set_sensitive(False)
+                btn.set_label(tr("Updating...", "更新中..."))
+                subprocess.Popen([exe_path, "--apply-update"])
+        upd_btn.connect("clicked", on_upd)
+        box.append(upd_btn)
+
     win.set_child(box)
     win.present()
 
@@ -203,6 +220,9 @@ app.run(None)
     std::string logPath = HostLogger::shared().logFilePath().string();
     std::string qrSizeStr = std::to_string(qrSize);
     std::string jaStr = isJa ? "1" : "0";
+    std::string updAvailStr = upd.updateAvailable ? "1" : "0";
+    std::string updManualStr = upd.manualUpdateRequired ? "1" : "0";
+    std::string exeStr = selfExePath();
 
     pid_t pid = ::fork();
     if (pid == 0) {
@@ -215,6 +235,11 @@ app.run(None)
                qrBits.c_str(),
                jaStr.c_str(),
                logPath.c_str(),
+               updAvailStr.c_str(),
+               upd.latestVersion.c_str(),
+               updManualStr.c_str(),
+               upd.releaseUrl.c_str(),
+               exeStr.c_str(),
                static_cast<char*>(nullptr));
         _exit(127);
     }

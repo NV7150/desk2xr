@@ -4,6 +4,7 @@
 #include "mcp_core.hpp"
 #include "mutter_backend.hpp"
 #include "self_test.hpp"
+#include "updater.hpp"
 #include "watchdog.hpp"
 #include <atomic>
 #include <csignal>
@@ -51,6 +52,18 @@ int main(int argc, char** argv) {
             int readFd = std::atoi(argv[i + 1]);
             std::string statePath = argv[i + 2];
             return d2x::WatchdogClient::runWatchdogProcess(readFd, statePath);
+        } else if (arg == "--apply-update-relaunch" && i + 2 < argc) {
+            pid_t oldPid = static_cast<pid_t>(std::atoi(argv[i + 1]));
+            std::string exePath = argv[i + 2];
+            std::vector<std::string> origArgs;
+            for (int j = i + 3; j < argc; ++j) {
+                std::string extra = argv[j];
+                if (extra == "--") continue;
+                origArgs.push_back(extra);
+            }
+            return d2x::HostUpdater::runRelaunchHelper(oldPid, exePath, origArgs);
+        } else if (arg == "--apply-update") {
+            return d2x::HostUpdater::shared().applyUpdateBlockingForCli();
         } else if (arg == "--show-ui") {
             return d2x::runLinuxCompanionUi(port);
         } else if (arg == "--install") {
@@ -95,6 +108,7 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
 
+    d2x::HostUpdater::shared().setOriginalArgs(argc, argv);
     d2x::WatchdogClient::shared().start();
 
     d2x::Desk2XRHttpServer server;
