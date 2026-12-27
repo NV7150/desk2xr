@@ -62,6 +62,46 @@
 
 namespace desk2xr {
 
+inline void pick_non_topmost_test_origin(int reqW, int reqH, int fallbackX, int fallbackY, int& outX, int& outY) {
+    outX = fallbackX;
+    outY = fallbackY;
+    RECT wr{};
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &wr, 0) ||
+        (wr.right - wr.left) < reqW + 40 || (wr.bottom - wr.top) < reqH + 40) {
+        return;
+    }
+    const int maxX = static_cast<int>(wr.right) - reqW - 20;
+    const int maxY = static_cast<int>(wr.bottom) - reqH - 20;
+    const int minX = static_cast<int>(wr.left) + 20;
+    const int minY = static_cast<int>(wr.top) + 20;
+    const int cands[][2] = {
+        { fallbackX, fallbackY },
+        { maxX, minY },
+        { maxX, maxY },
+        { minX, maxY },
+        { (minX + maxX) / 2, (minY + maxY) / 2 },
+        { maxX, (minY + maxY) / 2 },
+    };
+    auto isPointClearOfTopmost = [](int px, int py) -> bool {
+        HWND h = WindowFromPoint(POINT{ px, py });
+        HWND r = h ? GetAncestor(h, GA_ROOT) : nullptr;
+        if (!r) r = h;
+        if (!r || !IsWindow(r)) return true;
+        return (GetWindowLongPtrW(r, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
+    };
+    for (const auto& c : cands) {
+        const int cx = std::clamp(c[0], minX, maxX);
+        const int cy = std::clamp(c[1], minY, maxY);
+        if (isPointClearOfTopmost(cx + reqW / 2, cy + reqH / 2) &&
+            isPointClearOfTopmost(cx + 24, cy + 24) &&
+            isPointClearOfTopmost(cx + reqW - 24, cy + reqH - 24)) {
+            outX = cx;
+            outY = cy;
+            return;
+        }
+    }
+}
+
 inline int run_self_test() {
     std::printf("=== Desk2XR Host Self-Test ===\n");
 
@@ -2256,6 +2296,35 @@ inline int run_self_test() {
         const bool findOk = find_shell_taskbar_monitor_and_tray(mons, shellMon, trayRc) &&
                             shellMon.width > 0 && shellMon.height > 0 &&
                             trayRc.bottom > trayRc.top && trayRc.right > trayRc.left;
+        {
+            HWND liveTrayHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+            HMONITOR liveTrayMon = liveTrayHwnd ? MonitorFromWindow(liveTrayHwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+            MonitorSource fakeStg{};
+            fakeStg.id = "VIRTUAL4";
+            fakeStg.hmon = liveTrayMon;
+            fakeStg.is_primary = false;
+            fakeStg.rect = RECT{ 2560, 1584, 5120, 3184 };
+            fakeStg.width = 2560;
+            fakeStg.height = 1600;
+            fakeStg.dpi_percent = 100;
+            MonitorSource fakeMain{};
+            fakeMain.id = "VIRTUAL1";
+            fakeMain.hmon = nullptr;
+            fakeMain.is_primary = true;
+            fakeMain.rect = RECT{ 0, 0, 2560, 1600 };
+            fakeMain.width = 2560;
+            fakeMain.height = 1600;
+            fakeMain.dpi_percent = 100;
+            std::vector<MonitorSource> fakeMons{ fakeStg, fakeMain };
+            MonitorSource outExMon{};
+            RECT outExTray{};
+            const bool exOk = find_shell_taskbar_monitor_and_tray(fakeMons, outExMon, outExTray, "VIRTUAL4") &&
+                              outExMon.id == "VIRTUAL1";
+            if (!exOk) {
+                std::fprintf(stderr, "FAIL [ShellTaskbar]: excludeMonitorId failed (got=%s)\n", outExMon.id.c_str());
+                return 92;
+            }
+        }
         const RECT sysRc = query_systray_notify_rect(shellMon, trayRc);
         const LONG trayW = trayRc.right - trayRc.left;
         const LONG sysW = sysRc.right - sysRc.left;
@@ -2905,8 +2974,8 @@ inline int run_self_test() {
         wc.lpszClassName = L"Desk2XRSelfTestAppWin";
         RegisterClassW(&wc);
 
-        const int ox = GetSystemMetrics(SM_XVIRTUALSCREEN) + 40;
-        const int oy = GetSystemMetrics(SM_YVIRTUALSCREEN) + 40;
+        int ox = 0, oy = 0;
+        pick_non_topmost_test_origin(140, 140, GetSystemMetrics(SM_XVIRTUALSCREEN) + 40, GetSystemMetrics(SM_YVIRTUALSCREEN) + 40, ox, oy);
         const DWORD exStyles = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
         HWND hwndA = CreateWindowExW(exStyles, wc.lpszClassName, L"A", WS_OVERLAPPEDWINDOW,
                                      ox, oy, 140, 140, nullptr, nullptr, wc.hInstance, nullptr);
@@ -3140,8 +3209,8 @@ inline int run_self_test() {
             }
         };
 
-        const int ox = GetSystemMetrics(SM_XVIRTUALSCREEN) + 120;
-        const int oy = GetSystemMetrics(SM_YVIRTUALSCREEN) + 120;
+        int ox = 0, oy = 0;
+        pick_non_topmost_test_origin(520, 420, GetSystemMetrics(SM_XVIRTUALSCREEN) + 120, GetSystemMetrics(SM_YVIRTUALSCREEN) + 120, ox, oy);
         HWND ownerWin = CreateWindowExW(0x00000100, wc.lpszClassName, L"TopPopMain", WS_OVERLAPPEDWINDOW,
                                         ox, oy, 520, 420, nullptr, nullptr, wc.hInstance, nullptr);
         bool initBlueOk = false;
@@ -3397,8 +3466,8 @@ inline int run_self_test() {
         wc.lpszClassName = L"Desk2XRSelfTestCursorIso";
         RegisterClassW(&wc);
 
-        const int ox = GetSystemMetrics(SM_XVIRTUALSCREEN) + 160;
-        const int oy = GetSystemMetrics(SM_YVIRTUALSCREEN) + 160;
+        int ox = 0, oy = 0;
+        pick_non_topmost_test_origin(400, 300, GetSystemMetrics(SM_XVIRTUALSCREEN) + 160, GetSystemMetrics(SM_YVIRTUALSCREEN) + 160, ox, oy);
         HWND winTarget = CreateWindowExW(
             0, wc.lpszClassName, L"Desk2XR CursorTarget",
             WS_OVERLAPPEDWINDOW, ox, oy, 400, 300,
@@ -3969,7 +4038,7 @@ inline int run_self_test() {
                 anti_occlusion_detail::is_occlusion_throttled_window_class_or_proc(L"Chrome_WidgetWin_1", "chrome.exe") &&
                 anti_occlusion_detail::is_occlusion_throttled_window_class_or_proc(L"Chrome_WidgetWin_1", "antigravity.exe") &&
                 anti_occlusion_detail::is_occlusion_throttled_window_class_or_proc(L"MozillaWindowClass", "firefox.exe") &&
-                !anti_occlusion_detail::is_occlusion_throttled_window_class_or_proc(L"TaskManagerWindow", "taskmgr.exe") &&
+                anti_occlusion_detail::is_occlusion_throttled_window_class_or_proc(L"TaskManagerWindow", "taskmgr.exe") &&
                 !anti_occlusion_detail::is_occlusion_throttled_window_class_or_proc(L"Notepad", "notepad.exe") &&
                 !anti_occlusion_detail::is_occlusion_throttled_window_class_or_proc(L"CabinetWClass", "explorer.exe");
             if (!needOk) {
@@ -4315,6 +4384,352 @@ inline int run_self_test() {
             }
         }
         std::printf("PASS [StreamPacingAndSystrayIdle]: wait_for_wake_only, GpuTextureChangeDetector, and WindowMinorResizeDebouncer verified\n");
+    }
+
+    // UIAccess input hook SPSC ring & UIPI protection self-test
+    {
+        std::vector<uint8_t> shmBuf(sizeof(UiAccessInputHookShm), 0u);
+        auto* shm = reinterpret_cast<UiAccessInputHookShm*>(shmBuf.data());
+        shm->init_header();
+
+        // 1. Wraparound ordering across >1024 items
+        for (uint32_t i = 0; i < 1200u; ++i) {
+            UiAccessInputEvent ev{};
+            ev.kind = UIAIH_EV_RAW_MOUSE;
+            ev.dx = static_cast<int32_t>(i);
+            ev.dy = static_cast<int32_t>(i * 2u);
+            if (!shm->try_push(ev)) {
+                std::fprintf(stderr, "FAIL [UiAccessInputHook]: unexpected full ring at %u\n", i);
+                return 117;
+            }
+            UiAccessInputEvent out{};
+            if (!shm->try_pop(out) || out.kind != UIAIH_EV_RAW_MOUSE ||
+                out.dx != static_cast<int32_t>(i) || out.dy != static_cast<int32_t>(i * 2u)) {
+                std::fprintf(stderr, "FAIL [UiAccessInputHook]: SPSC wraparound order mismatch at %u\n", i);
+                return 117;
+            }
+        }
+        UiAccessInputEvent emptyOut{};
+        if (shm->try_pop(emptyOut)) {
+            std::fprintf(stderr, "FAIL [UiAccessInputHook]: empty ring unexpectedly popped\n");
+            return 117;
+        }
+
+        // 2. Full-queue drop counting
+        shm->reset_ring();
+        for (uint32_t i = 0; i < UiAccessInputHookShm::kRingCapacity; ++i) {
+            UiAccessInputEvent ev{};
+            ev.kind = UIAIH_EV_KB_UHID_KEY;
+            ev.vkCode = i;
+            if (!shm->try_push(ev)) {
+                std::fprintf(stderr, "FAIL [UiAccessInputHook]: failed to fill slot %u\n", i);
+                return 117;
+            }
+        }
+        UiAccessInputEvent overflowEv{};
+        overflowEv.kind = UIAIH_EV_KB_CMD;
+        overflowEv.subCmd = UIAIH_CMD_HOST_STOP;
+        if (shm->try_push(overflowEv) || shm->droppedEvents.load() != 1u) {
+            std::fprintf(stderr, "FAIL [UiAccessInputHook]: overflow drop counter mismatch (%u)\n", shm->droppedEvents.load());
+            return 117;
+        }
+        shm->resetEpoch.fetch_add(1u);
+        shm->stateFlags.store(UIAIH_FLAG_SESSION_ACTIVE | UIAIH_FLAG_UHID_CONNECTED);
+        if (shm->resetEpoch.load() != 1u ||
+            (shm->stateFlags.load() & (UIAIH_FLAG_SESSION_ACTIVE | UIAIH_FLAG_UHID_CONNECTED)) !=
+                (UIAIH_FLAG_SESSION_ACTIVE | UIAIH_FLAG_UHID_CONNECTED)) {
+            std::fprintf(stderr, "FAIL [UiAccessInputHook]: atomic state/epoch mismatch\n");
+            return 117;
+        }
+
+        // 3. UIPI protection & cursor-origin truth table
+        if (is_pid_uipi_protected(GetCurrentProcessId())) {
+            std::fprintf(stderr, "FAIL [UiAccessInputHook]: self PID must not be flagged UIPI-protected\n");
+            return 117;
+        }
+        if (evaluate_point_or_cursor_or_fg_uipi(false, false, false, false) ||
+            !evaluate_point_or_cursor_or_fg_uipi(true, false, false, false) ||
+            !evaluate_point_or_cursor_or_fg_uipi(false, true, false, false) ||
+            !evaluate_point_or_cursor_or_fg_uipi(false, false, true, false) ||
+            !evaluate_point_or_cursor_or_fg_uipi(false, false, false, true)) {
+            std::fprintf(stderr, "FAIL [UiAccessInputHook]: evaluate_point_or_cursor_or_fg_uipi truth table mismatch\n");
+            return 117;
+        }
+        std::printf("PASS [UiAccessInputHook]: SPSC ring wraparound/overflow, atomic state, and UIPI origin guard verified\n");
+    }
+
+    // Dynamic window motion probe, classifier, staging placement solver, live restore & anti-occlusion dynamic override self-test
+    {
+        // 1. GpuWindowMotionProbe on synthetic D3D11 textures
+        {
+            D3DContext mpD3d;
+            if (!create_d3d_context(mpD3d, nullptr)) {
+                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: create_d3d_context failed\n");
+                return 118;
+            }
+            constexpr uint32_t kW = 256u, kH = 256u;
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = kW;
+            td.Height = kH;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            std::vector<uint8_t> buf(kW * kH * 4u, 0x20u);
+            D3D11_SUBRESOURCE_DATA init{ buf.data(), kW * 4u, 0 };
+            winrt::com_ptr<ID3D11Texture2D> tex;
+            if (FAILED(mpD3d.device->CreateTexture2D(&td, &init, tex.put()))) {
+                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: CreateTexture2D failed\n");
+                return 118;
+            }
+            GpuWindowMotionProbe probe;
+            const float r0 = probe.sample_changed_ratio(mpD3d.device.get(), mpD3d.context.get(), tex.get());
+            const float rSame = probe.sample_changed_ratio(mpD3d.device.get(), mpD3d.context.get(), tex.get());
+            // Tiny 1px blink
+            buf[(kH / 2u) * kW * 4u + (kW / 2u) * 4u + 1u] = 0xE0u;
+            mpD3d.context->UpdateSubresource(tex.get(), 0, nullptr, buf.data(), kW * 4u, 0);
+            const float r1px = probe.sample_changed_ratio(mpD3d.device.get(), mpD3d.context.get(), tex.get());
+            // Full frame big change (> 10% across all ROIs)
+            std::fill(buf.begin(), buf.end(), 0xB0u);
+            mpD3d.context->UpdateSubresource(tex.get(), 0, nullptr, buf.data(), kW * 4u, 0);
+            const float rBig = probe.sample_changed_ratio(mpD3d.device.get(), mpD3d.context.get(), tex.get());
+            if (r0 != 0.0f || rSame != 0.0f || r1px >= 0.01f || rBig < 0.08f) {
+                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: GpuWindowMotionProbe mismatch (r0=%.3f same=%.3f 1px=%.3f big=%.3f)\n",
+                             r0, rSame, r1px, rBig);
+                return 118;
+            }
+        }
+
+        // 2. WindowMotionClassifier hysteresis
+        {
+            WindowMotionClassifier cls;
+            if (cls.observe(1000, 0.005f) || cls.observe(1500, 0.01f) || cls.observe(2000, 0.02f)) {
+                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: classifier promoted on small blink\n");
+                return 118;
+            }
+            if (cls.observe(3000, 0.05f)) {
+                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: classifier promoted on single hit\n");
+                return 118;
+            }
+            if (!cls.observe(4500, 0.04f) || !cls.is_dynamic()) {
+                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: classifier failed to promote on 2 hits in 4s\n");
+                return 118;
+            }
+            if (!cls.tick_idle(10000) || cls.tick_idle(13000) || cls.is_dynamic()) {
+                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: classifier demotion timing mismatch\n");
+                return 118;
+            }
+        }
+
+        // 3. compute_staging_placements pure solver
+        {
+            HWND hFoc = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x101));
+            HWND hDyn1 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x102));
+            HWND hDyn2 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x103));
+            HWND hTop = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x104));
+            HWND hMax = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x105));
+            HWND hGame = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x106));
+            RECT stgWork{ 2560, 1584, 4480, 2664 };
+            std::vector<StagingWindowInput> inputs = {
+                { hFoc,  RECT{ 0, 0, 1600, 1000 }, true,  true,  false, false, true,  false },
+                { hDyn1, RECT{ 100, 100, 900, 700 }, false, true,  false, false, true,  false },
+                { hDyn2, RECT{ 120, 120, 920, 720 }, false, true,  false, false, true,  false },
+                { hTop,  RECT{ 200, 200, 800, 600 }, false, false, true,  false, true,  false },
+                { hMax,  RECT{ 0, 0, 2560, 1600 }, false, true,  false, true,  true,  false },
+                { hGame, RECT{ 0, 0, 2560, 1600 }, false, true,  false, false, false, false },
+            };
+            auto placements = compute_staging_placements(inputs, stgWork);
+            if (placements.size() != 3 ||
+                placements[0].hwnd != hDyn1 ||
+                placements[1].hwnd != hDyn2 ||
+                placements[2].hwnd != hTop ||
+                placements[0].isStubbornTopmost ||
+                !placements[2].isStubbornTopmost ||
+                placements[1].targetVisX == placements[0].targetVisX ||
+                placements[2].targetVisX == placements[1].targetVisX ||
+                placements[2].targetVisX < stgWork.right - 600 - 48) {
+                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: compute_staging_placements mismatch (count=%zu)\n", placements.size());
+                return 118;
+            }
+
+            // Already-staged window increments cascade so a newly-staged window does not stack identically
+            {
+                HWND hAlready = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x110));
+                HWND hNewDyn = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x111));
+                HWND hMainOcc = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x112));
+                std::vector<StagingWindowInput> cascadeAfterStaged = {
+                    { hAlready, RECT{ 2560, 1584, 3360, 2184 }, false, true,  false, false, true, true  },
+                    { hNewDyn,  RECT{ 100, 100, 900, 700 },     false, true,  false, false, true, false },
+                    { hMainOcc, RECT{ 120, 120, 920, 720 },     false, false, false, false, true, false },
+                };
+                auto cascadeOut = compute_staging_placements(cascadeAfterStaged, stgWork);
+                if (cascadeOut.size() != 2 ||
+                    cascadeOut[0].hwnd != hAlready ||
+                    cascadeOut[1].hwnd != hNewDyn ||
+                    cascadeOut[1].targetVisX == 2560) {
+                    std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: cascade after already-staged failed (count=%zu)\n", cascadeOut.size());
+                    return 118;
+                }
+            }
+
+            // Focused normal staged window overlapped by stubborn topmost in staging restores to main monitor;
+            // non-overlapping focused normal staged window stays resident.
+            {
+                HWND hStagedNormal = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x113));
+                HWND hStagedTop = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x114));
+                std::vector<StagingWindowInput> overlapTopInputs = {
+                    { hStagedNormal, RECT{ 2560, 1584, 4100, 2500 }, true,  false, false, false, true, true },
+                    { hStagedTop,    RECT{ 3200, 1584, 4480, 2500 }, false, false, true,  false, true, true },
+                };
+                auto overlapTopOut = compute_staging_placements(overlapTopInputs, stgWork);
+                if (overlapTopOut.size() != 1 || overlapTopOut[0].hwnd != hStagedTop) {
+                    std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: focused normal under topmost did not restore (count=%zu)\n", overlapTopOut.size());
+                    return 118;
+                }
+
+                std::vector<StagingWindowInput> disjointTopInputs = {
+                    { hStagedNormal, RECT{ 2560, 1584, 3160, 2184 }, true,  false, false, false, true, true },
+                    { hStagedTop,    RECT{ 3880, 1584, 4480, 2184 }, false, false, true,  false, true, true },
+                };
+                auto disjointTopOut = compute_staging_placements(disjointTopInputs, stgWork);
+                if (disjointTopOut.size() != 2) {
+                    std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: disjoint focused normal did not stay resident (count=%zu)\n", disjointTopOut.size());
+                    return 118;
+                }
+            }
+
+            // Verify staging corner computation (pure CCD helper)
+            {
+                LONG cx = 0, cy = 0;
+                if (compute_staging_corner_pos({}, cx, cy)) {
+                    std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: compute_staging_corner_pos accepted empty list\n");
+                    return 118;
+                }
+                if (!compute_staging_corner_pos({ RECT{ 0, 0, 2560, 1600 } }, cx, cy) || cx != 2560 || cy != 1584) {
+                    std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: single-monitor staging corner mismatch (%ld,%ld)\n", cx, cy);
+                    return 118;
+                }
+                if (!compute_staging_corner_pos({ RECT{ 0, 0, 2560, 1600 }, RECT{ 2560, 0, 4480, 1080 } }, cx, cy) || cx != 4480 || cy != 1584) {
+                    std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: multi-monitor staging corner mismatch (%ld,%ld)\n", cx, cy);
+                    return 118;
+                }
+            }
+
+            // Already-staged window stays resident at its exact position even when focused & paused
+            HWND hStagedFoc = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x107));
+            std::vector<StagingWindowInput> stagedFocusInputs = {
+                { hStagedFoc, RECT{ 2610, 1620, 3410, 2220 }, true, false, false, false, true, true },
+            };
+            auto stagedFocusOut = compute_staging_placements(stagedFocusInputs, stgWork);
+            if (stagedFocusOut.size() != 1 ||
+                stagedFocusOut[0].hwnd != hStagedFoc ||
+                stagedFocusOut[0].targetVisX != 2610 ||
+                stagedFocusOut[0].targetVisY != 1620) {
+                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: already-staged focused window teleported or dropped\n");
+                return 118;
+            }
+
+            // Unfocused dynamic window overlapping an unfocused static window on main monitor still stages
+            HWND hStaticUnfoc = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x108));
+            HWND hDynUnfoc = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x109));
+            std::vector<StagingWindowInput> unfocOverlapInputs = {
+                { hStaticUnfoc, RECT{ 100, 100, 1200, 900 }, false, false, false, false, true, false },
+                { hDynUnfoc,    RECT{ 200, 200, 1000, 800 }, false, true,  false, false, true, false },
+            };
+            auto unfocOverlapOut = compute_staging_placements(unfocOverlapInputs, stgWork);
+            if (unfocOverlapOut.size() != 1 || unfocOverlapOut[0].hwnd != hDynUnfoc) {
+                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: unfocused dynamic overlap failed to stage\n");
+                return 118;
+            }
+        }
+
+        // 4. Live WindowStagingManager move, registry round-trip, restore, and dynamicTargetHwnds anti-occlusion test
+        {
+            WindowStagingManager::ScopedRegValueOverrideForTest stgRegGuard(L"StagedWindowRects_SelfTest");
+            WindowAntiOcclusionManager::ScopedRegValueOverrideForTest aoRegGuard2(L"AntiOcclusionHwnds_SelfTest");
+            const wchar_t* kCls = L"Desk2XR_XrViewWindowClass";
+            WNDCLASSW wc{};
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.hbrBackground = CreateSolidBrush(RGB(32, 64, 96));
+            wc.lpszClassName = kCls;
+            ATOM atom = RegisterClassW(&wc);
+
+            HWND hwFoc = CreateWindowExW(0, kCls, L"STG_Test_Foc", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                         100, 100, 420, 320, nullptr, nullptr, wc.hInstance, nullptr);
+            HWND hwDyn = CreateWindowExW(0, kCls, L"STG_Test_Dyn", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                         100, 100, 420, 320, nullptr, nullptr, wc.hInstance, nullptr);
+            auto cleanup = [&]() {
+                WindowStagingManager::instance().restore_all();
+                WindowAntiOcclusionManager::instance().restore_all();
+                if (hwDyn) DestroyWindow(hwDyn);
+                if (hwFoc) DestroyWindow(hwFoc);
+                if (atom) UnregisterClassW(kCls, wc.hInstance);
+                if (wc.hbrBackground) DeleteObject(wc.hbrBackground);
+            };
+            if (!hwFoc || !hwDyn) {
+                cleanup();
+                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: CreateWindowExW failed\n");
+                return 119;
+            }
+            RECT origDyn{};
+            GetWindowRect(hwDyn, &origDyn);
+
+            // Registry encode/decode check
+            {
+                window_staging_detail::SavedRectEntry e{ hwDyn, 4321u, -10, 25, 800, 600, false };
+                auto dec = window_staging_detail::decode_saved_rects_from_reg(
+                    window_staging_detail::encode_saved_rects_for_reg({ e }));
+                if (dec.size() != 1 || dec[0].hwnd != hwDyn || dec[0].pid != 4321u ||
+                    dec[0].origLeft != -10 || dec[0].origTop != 25 || dec[0].origW != 800 || dec[0].origH != 600) {
+                    cleanup();
+                    std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: registry encode/decode mismatch\n");
+                    return 119;
+                }
+            }
+
+            // Verify dynamicTargetHwnds triggers anti-occlusion even for non-browser class
+            SetWindowPos(hwFoc, HWND_TOP, 100, 100, 420, 320, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            SetWindowPos(hwDyn, hwFoc, 100, 100, 420, 320, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            std::unordered_set<HWND> dynSet{ hwDyn };
+            WindowAntiOcclusionManager::instance().reconcile({ hwFoc, hwDyn }, /*includeAllTargetsForTest=*/false, &dynSet);
+            const LONG_PTR focEx = GetWindowLongPtrW(hwFoc, GWL_EXSTYLE);
+            COLORREF ck = 0; BYTE al = 0; DWORD fl = 0;
+            const bool dynAoOk = ((focEx & WS_EX_LAYERED) != 0) &&
+                                 GetLayeredWindowAttributes(hwFoc, &ck, &al, &fl) &&
+                                 al == WindowAntiOcclusionManager::kAntiOcclusionAlpha;
+            WindowAntiOcclusionManager::instance().restore_all();
+
+            // Stage hwDyn into a distinct area and verify restore brings it back
+            RECT fakeStgWork{ 720, 120, 1300, 600 };
+            std::vector<StagingWindowInput> stgIn = {
+                { hwFoc, RECT{}, true,  false, false, false, true, false },
+                { hwDyn, RECT{}, false, true,  false, false, true, false },
+            };
+            WindowStagingManager::instance().reconcile(stgIn, true, fakeStgWork);
+            Sleep(40);
+            const bool wasStaged = WindowStagingManager::instance().is_hwnd_staged(hwDyn);
+            RECT movedDyn{};
+            GetWindowRect(hwDyn, &movedDyn);
+            WindowStagingManager::instance().restore_all();
+            Sleep(40);
+            RECT restoredDyn{};
+            GetWindowRect(hwDyn, &restoredDyn);
+            const bool movedOk = std::abs(movedDyn.left - 720) <= 32;
+            const bool restoredOk = (WindowStagingManager::instance().staged_count() == 0) &&
+                                    (std::abs(restoredDyn.left - origDyn.left) <= 4) &&
+                                    (std::abs(restoredDyn.top - origDyn.top) <= 4);
+            cleanup();
+            if (!dynAoOk || !wasStaged || !movedOk || !restoredOk) {
+                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: live test failed (dynAo=%d staged=%d moved=%d [%ld] restored=%d [%ld,%ld vs %ld,%ld])\n",
+                             dynAoOk ? 1 : 0, wasStaged ? 1 : 0, movedOk ? 1 : 0, movedDyn.left,
+                             restoredOk ? 1 : 0, restoredDyn.left, restoredDyn.top, origDyn.left, origDyn.top);
+                return 119;
+            }
+        }
+        std::printf("PASS [WindowStagingAndMotion]: GpuWindowMotionProbe, WindowMotionClassifier, staging solver, live move/restore, and dynamic anti-occlusion verified\n");
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");

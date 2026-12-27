@@ -259,6 +259,27 @@ inline bool is_input_desktop_non_default_display_check() {
     return GetLastError() == ERROR_ACCESS_DENIED;
 }
 
+inline bool compute_staging_corner_pos(const std::vector<RECT>& userMonRects, LONG& outX, LONG& outY) {
+    bool hasAny = false;
+    LONG maxRight = 0;
+    LONG maxBottom = 0;
+    for (const RECT& r : userMonRects) {
+        if (r.right <= r.left || r.bottom <= r.top) continue;
+        if (!hasAny) {
+            maxRight = r.right;
+            maxBottom = r.bottom;
+            hasAny = true;
+        } else {
+            maxRight = std::max(maxRight, r.right);
+            maxBottom = std::max(maxBottom, r.bottom);
+        }
+    }
+    if (!hasAny) return false;
+    outX = maxRight;
+    outY = maxBottom - 16;
+    return true;
+}
+
 class DisplayTopologyManager {
 public:
     struct SavedPhysMonitor {
@@ -391,6 +412,7 @@ public:
 
     void stop() {
         if (m_stop.exchange(true)) return;
+        notify_staging_releasing();
         if (m_arOnlyMode.load()) {
             std::string err;
             set_ar_only_mode(false, 0, err);
@@ -401,6 +423,41 @@ public:
         }
         if (m_watchdogThread.joinable()) m_watchdogThread.join();
         if (m_hotkeyThread.joinable()) m_hotkeyThread.join();
+    }
+
+    void set_on_staging_releasing_callback(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lk(m_stagingCbMtx);
+        m_onStagingReleasingCb = std::move(cb);
+    }
+
+    int staging_virtual_slot() const {
+        return m_stagingVirtualSlot.load(std::memory_order_acquire);
+    }
+
+    std::string staging_monitor_id() const {
+        int slot = m_stagingVirtualSlot.load(std::memory_order_acquire);
+        if (slot < 0 || slot >= 4) return {};
+        return "VIRTUAL" + std::to_string(slot + 1);
+    }
+
+    bool query_staging_monitor_rect(RECT& outRect, RECT& outWorkRect, HMONITOR* outHmon = nullptr) const {
+        outRect = RECT{};
+        outWorkRect = RECT{};
+        if (outHmon) *outHmon = nullptr;
+        const std::string sid = staging_monitor_id();
+        if (sid.empty()) return false;
+        auto mons = enumerate_monitors_cached(m_topologyEpoch.load(std::memory_order_relaxed), 500);
+        for (const auto& m : mons) {
+            if (m.is_virtual && m.id == sid && m.rect.right > m.rect.left && m.rect.bottom > m.rect.top) {
+                outRect = m.rect;
+                outWorkRect = (m.work_rect.right > m.work_rect.left && m.work_rect.bottom > m.work_rect.top)
+                    ? m.work_rect
+                    : m.rect;
+                if (outHmon) *outHmon = m.hmon;
+                return true;
+            }
+        }
+        return false;
     }
 
     void touch_activity() {
@@ -442,10 +499,15 @@ public:
 
     std::string get_state_json() {
         auto mons = enumerate_monitors();
+        const std::string stagingId = staging_monitor_id();
         int virt = 0, phys = 0;
         for (const auto& m : mons) {
-            if (m.is_virtual) virt++;
-            else phys++;
+            if (m.is_virtual) {
+                if (!stagingId.empty() && m.id == stagingId) continue;
+                virt++;
+            } else {
+                phys++;
+            }
         }
         bool arOnly = m_arOnlyMode.load() && (phys == 0);
         bool blackout = ScreenToolsManager::instance().is_blackout_enabled() && !arOnly && (phys > 0);
@@ -469,9 +531,30 @@ public:
         sync_virtual_slots_from_active(mons);
         std::set<int> activeBefore = detect_active_virtual_slots_locked(mons);
         apply_default_spec_to_inactive_slots_locked(activeBefore, defW, defH, defHz, defDpi);
-        m_userRequestedVirtualCount = std::max(0, std::min(4, count));
+        const int clampedCount = std::max(0, std::min(4, count));
+        m_userRequestedVirtualCount = clampedCount;
         m_headlessAutoVirt = false;
-        return set_virtual_count_locked(count, errOut, false);
+        const int curStaging = m_stagingVirtualSlot.load(std::memory_order_acquire);
+        if (curStaging >= 0 && clampedCount > curStaging) {
+            notify_staging_releasing();
+            m_stagingVirtualSlot.store(-1, std::memory_order_release);
+        }
+        if (m_arOnlyMode.load() && m_stagingVirtualSlot.load(std::memory_order_acquire) >= 0) {
+            std::set<int> targetSlots;
+            int effCount = std::max(1, clampedCount);
+            for (int ti = 0; ti < effCount; ++ti) targetSlots.insert(ti);
+            const int keepStaging = m_stagingVirtualSlot.load(std::memory_order_acquire);
+            if (keepStaging >= 0 && !targetSlots.count(keepStaging)) {
+                targetSlots.insert(keepStaging);
+            }
+            bool ok = apply_virtual_slots_locked(std::move(targetSlots), errOut, false);
+            if (ok) {
+                position_staging_monitor_at_corner_locked();
+                bump_topology_epoch();
+            }
+            return ok;
+        }
+        return set_virtual_count_locked(clampedCount, errOut, false);
     }
 
     bool add_virtual_monitor(std::string& outAddedId, std::string& errOut,
@@ -489,12 +572,25 @@ public:
         sync_virtual_slots_from_active(mons);
         std::set<int> activeSlots = detect_active_virtual_slots_locked(mons);
         int maxSlots = std::min(4, static_cast<int>(availVddTargets.size()));
+        const int curStaging = m_stagingVirtualSlot.load(std::memory_order_acquire);
         int nextSlot = -1;
         for (int s = 0; s < maxSlots; ++s) {
+            if (s == curStaging) continue;
             if (!activeSlots.count(s)) {
                 nextSlot = s;
                 break;
             }
+        }
+        if (nextSlot < 0 && curStaging >= 0 && curStaging < maxSlots) {
+            // Reclaim reserved staging slot for user-requested monitor.
+            notify_staging_releasing();
+            m_stagingVirtualSlot.store(-1, std::memory_order_release);
+            m_userRequestedVirtualCount = static_cast<int>(activeSlots.size());
+            outAddedId = "VIRTUAL" + std::to_string(curStaging + 1);
+            recompact_layout_after_resize_locked();
+            bump_topology_epoch();
+            DESK2XR_LOG_INFO("[display] Reclaimed staging virtual slot %s for user monitor", outAddedId.c_str());
+            return true;
         }
         if (nextSlot < 0) {
             errOut = "max_virtual_monitors_reached";
@@ -505,7 +601,12 @@ public:
 
         std::set<int> nextSlots = activeSlots;
         nextSlots.insert(nextSlot);
-        m_userRequestedVirtualCount = static_cast<int>(nextSlots.size());
+        int userCnt = static_cast<int>(nextSlots.size());
+        if (m_stagingVirtualSlot.load(std::memory_order_acquire) >= 0 &&
+            nextSlots.count(m_stagingVirtualSlot.load(std::memory_order_acquire))) {
+            userCnt--;
+        }
+        m_userRequestedVirtualCount = std::max(0, userCnt);
         if (!apply_virtual_slots_locked(nextSlots, errOut, false)) {
             return false;
         }
@@ -543,8 +644,13 @@ public:
             errOut = "virtual_slot_not_found";
             return false;
         }
+        const int curStaging = m_stagingVirtualSlot.load(std::memory_order_acquire);
+        size_t userActiveCount = activeSlots.size();
+        if (curStaging >= 0 && activeSlots.count(curStaging) && userActiveCount > 0) {
+            userActiveCount--;
+        }
 
-        if (m_arOnlyMode.load() && activeSlots.size() <= 1) {
+        if (m_arOnlyMode.load() && userActiveCount <= 1 && targetSlot != curStaging) {
             errOut = "cannot_remove_last_in_ar_only";
             return false;
         }
@@ -561,7 +667,17 @@ public:
         nextSlots.erase(targetSlot);
         m_savedLayoutById.erase(removedId);
         m_headlessAutoVirt = false;
-        m_userRequestedVirtualCount = static_cast<int>(nextSlots.size());
+        int remainingStaging = curStaging;
+        if (targetSlot == curStaging) {
+            notify_staging_releasing();
+            m_stagingVirtualSlot.store(-1, std::memory_order_release);
+            remainingStaging = -1;
+        }
+        int nextUserCnt = static_cast<int>(nextSlots.size());
+        if (remainingStaging >= 0 && nextSlots.count(remainingStaging) && nextUserCnt > 0) {
+            nextUserCnt--;
+        }
+        m_userRequestedVirtualCount = std::max(0, nextUserCnt);
 
         if (!apply_virtual_slots_locked(nextSlots, errOut)) {
             return false;
@@ -661,6 +777,17 @@ public:
             int idx = std::atoi(target->id.c_str() + 7) - 1;
             if (idx >= 0 && idx < 4) {
                 m_virtualSlots[idx] = { target->width, target->height, target->refresh_hz, dpiPercent, true };
+            }
+        }
+        const int stgSlot = m_stagingVirtualSlot.load(std::memory_order_acquire);
+        const std::string stgId = staging_monitor_id();
+        if (stgSlot >= 0 && stgSlot < 4 && !stgId.empty() && target->id != stgId) {
+            for (const auto& sm : mons) {
+                if (sm.id == stgId && sm.is_virtual) {
+                    apply_monitor_dpi_percent(sm, dpiPercent);
+                    m_virtualSlots[stgSlot].dpi = dpiPercent;
+                    break;
+                }
             }
         }
         bump_topology_epoch();
@@ -860,17 +987,27 @@ public:
     bool set_monitor_layout(const std::vector<MonitorLayoutEntry>& entries, std::string& errOut) {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto mons = enumerate_monitors();
-        if (mons.empty()) {
+        const std::string stagingId = staging_monitor_id();
+        std::vector<MonitorSource> userMons;
+        userMons.reserve(mons.size());
+        for (const auto& m : mons) {
+            if (!stagingId.empty() && m.id == stagingId) continue;
+            userMons.push_back(m);
+        }
+        if (userMons.empty()) {
             errOut = "no_monitors";
             return false;
         }
-        if (mons.size() == 1) {
+        if (userMons.size() == 1) {
+            if (!stagingId.empty()) {
+                position_staging_monitor_at_corner_locked();
+            }
             return true;
         }
 
         std::vector<SolvedMonitorRect> req;
-        req.reserve(mons.size());
-        for (const auto& m : mons) {
+        req.reserve(userMons.size());
+        for (const auto& m : userMons) {
             SolvedMonitorRect sr;
             sr.id = m.id;
             sr.device_name = m.device_name;
@@ -897,6 +1034,9 @@ public:
         for (const auto& s : solved) {
             m_savedLayoutById[s.id] = { s.x, s.y };
         }
+        if (!stagingId.empty()) {
+            position_staging_monitor_at_corner_locked();
+        }
         bump_topology_epoch();
         DESK2XR_LOG_INFO("[display] Applied custom monitor layout (%zu monitors)", solved.size());
         return true;
@@ -904,29 +1044,41 @@ public:
 
     void recompact_layout_after_resize_locked() {
         auto postMons = enumerate_monitors();
-        if (postMons.size() < 2) return;
-        std::vector<SolvedMonitorRect> req;
-        req.reserve(postMons.size());
+        const std::string stagingId = staging_monitor_id();
+        std::vector<MonitorSource> userMons;
+        userMons.reserve(postMons.size());
         for (const auto& m : postMons) {
-            req.push_back({ m.id, m.device_name, m.rect.left, m.rect.top, m.width, m.height, m.is_primary, m.is_virtual });
+            if (!stagingId.empty() && m.id == stagingId) continue;
+            userMons.push_back(m);
         }
-        auto solved = solve_connected_monitor_layout(std::move(req));
-        bool moved = false;
-        for (const auto& s : solved) {
-            for (const auto& m : postMons) {
-                if (m.id == s.id && (m.rect.left != s.x || m.rect.top != s.y)) {
-                    moved = true;
-                    break;
+        if (userMons.size() >= 2) {
+            std::vector<SolvedMonitorRect> req;
+            req.reserve(userMons.size());
+            for (const auto& m : userMons) {
+                req.push_back({ m.id, m.device_name, m.rect.left, m.rect.top, m.width, m.height, m.is_primary, m.is_virtual });
+            }
+            auto solved = solve_connected_monitor_layout(std::move(req));
+            bool moved = false;
+            for (const auto& s : solved) {
+                for (const auto& m : userMons) {
+                    if (m.id == s.id && (m.rect.left != s.x || m.rect.top != s.y)) {
+                        moved = true;
+                        break;
+                    }
+                }
+                if (moved) break;
+            }
+            if (moved) {
+                std::string layoutErr;
+                if (apply_solved_layout_locked(solved, layoutErr)) {
+                    for (const auto& s : solved) {
+                        m_savedLayoutById[s.id] = { s.x, s.y };
+                    }
                 }
             }
-            if (moved) break;
         }
-        if (!moved) return;
-        std::string layoutErr;
-        if (apply_solved_layout_locked(solved, layoutErr)) {
-            for (const auto& s : solved) {
-                m_savedLayoutById[s.id] = { s.x, s.y };
-            }
+        if (!stagingId.empty()) {
+            position_staging_monitor_at_corner_locked();
         }
     }
 
@@ -1113,8 +1265,52 @@ public:
             int targetVirt = (requestedVirtualCount > 0)
                 ? std::min(4, requestedVirtualCount)
                 : std::max(1, m_userRequestedVirtualCount);
-            if (curVirt == 0) {
-                if (!set_virtual_count_locked(targetVirt, errOut, false)) {
+            std::set<int> desiredSlots = activeBefore;
+            if (desiredSlots.empty()) {
+                for (int ti = 0; ti < targetVirt; ++ti) desiredSlots.insert(ti);
+            }
+
+            // Reserve one unused VDD slot as a hidden AR staging monitor (same DPI as primary
+            // virtual monitor so moving windows never triggers WM_DPICHANGED).
+            auto availVddTargets = collect_sorted_vdd_targets();
+            const int maxSlots = std::min(4, static_cast<int>(availVddTargets.size()));
+            const int prevStaging = m_stagingVirtualSlot.load(std::memory_order_acquire);
+            int chosenStagingSlot = -1;
+            if (m_arOnlyMode.load() && prevStaging >= 0 && prevStaging < maxSlots && desiredSlots.count(prevStaging)) {
+                chosenStagingSlot = prevStaging;
+            } else if (maxSlots >= 2 && static_cast<int>(desiredSlots.size()) < maxSlots) {
+                for (int s = maxSlots - 1; s >= 0; --s) {
+                    if (!desiredSlots.count(s)) {
+                        chosenStagingSlot = s;
+                        break;
+                    }
+                }
+            }
+            if (chosenStagingSlot >= 0) {
+                int refSlot = *desiredSlots.begin();
+                for (int s : desiredSlots) {
+                    if (s != chosenStagingSlot) {
+                        refSlot = s;
+                        break;
+                    }
+                }
+                VirtualModeSpec refSpec = (refSlot >= 0 && refSlot < 4 && m_virtualSlots[refSlot].customized)
+                    ? m_virtualSlots[refSlot]
+                    : (m_defaultVirtualSpec.customized ? m_defaultVirtualSpec : VirtualModeSpec{ 1920, 1080, 60, 100, true });
+                const int stgW = std::clamp(refSpec.width, 1280, 2560);
+                const int stgH = std::clamp(refSpec.height, 720, 1600);
+                const int stgHz = (refSpec.hz >= 30 && refSpec.hz <= 120) ? refSpec.hz : 60;
+                const int stgDpi = (refSpec.dpi >= 100 && refSpec.dpi <= 300) ? refSpec.dpi : 100;
+                m_virtualSlots[chosenStagingSlot] = { stgW, stgH, stgHz, stgDpi, true };
+                m_stagingVirtualSlot.store(chosenStagingSlot, std::memory_order_release);
+                desiredSlots.insert(chosenStagingSlot);
+            } else {
+                m_stagingVirtualSlot.store(-1, std::memory_order_release);
+            }
+
+            if (curVirt == 0 || desiredSlots != activeBefore) {
+                if (!apply_virtual_slots_locked(desiredSlots, errOut, false)) {
+                    m_stagingVirtualSlot.store(-1, std::memory_order_release);
                     return false;
                 }
             }
@@ -1123,6 +1319,7 @@ public:
             m_desiredVirtualCount = static_cast<int>(m_activeVirtualSlots.size());
             curVirt = m_desiredVirtualCount;
             if (curVirt < 1) {
+                m_stagingVirtualSlot.store(-1, std::memory_order_release);
                 errOut = "no_active_virtual_monitor";
                 return false;
             }
@@ -1136,17 +1333,37 @@ public:
                         SysBridgeClient::instance().is_available())) {
                     DESK2XR_LOG_INFO("[display] Virtual-only topology already active during controllable secure desktop; marking AR-Only active (virtual=%d)", curVirt);
                 } else {
+                    m_stagingVirtualSlot.store(-1, std::memory_order_release);
                     errOut = (ccdErr == "secure_desktop_active_uac_or_lock") ? "secure_desktop_uncontrollable_in_xr" : ccdErr;
                     return false;
                 }
             }
 
+            if (m_stagingVirtualSlot.load(std::memory_order_acquire) >= 0) {
+                position_staging_monitor_at_corner_locked();
+            }
+            auto postMons = enumerate_monitors();
+            m_activeVirtualSlots = detect_active_virtual_slots_locked(postMons);
+            m_desiredVirtualCount = static_cast<int>(m_activeVirtualSlots.size());
+            if (chosenStagingSlot >= 0 && !m_activeVirtualSlots.count(chosenStagingSlot)) {
+                DESK2XR_LOG_WARN("[display] Staging slot %d did not remain active after AR-Only CCD (active=%zu); disabling staging monitor",
+                                 chosenStagingSlot, m_activeVirtualSlots.size());
+                m_stagingVirtualSlot.store(-1, std::memory_order_release);
+            }
+            const int finalStaging = m_stagingVirtualSlot.load(std::memory_order_acquire);
+            const int totalVirt = static_cast<int>(m_activeVirtualSlots.size());
+            const int userVirt = (finalStaging >= 0 && m_activeVirtualSlots.count(finalStaging))
+                ? std::max(0, totalVirt - 1)
+                : totalVirt;
             m_arOnlyMode.store(true);
             bump_topology_epoch();
             touch_activity();
-            DESK2XR_LOG_INFO("[display] Entered AR-Only Mode (physical monitors OFF, virtual=%d)", curVirt);
+            DESK2XR_LOG_INFO("[display] Entered AR-Only Mode (physical monitors OFF, user_virtual=%d, total_virtual=%d, staging_slot=%d)",
+                             userVirt, totalVirt, finalStaging);
             return true;
         } else {
+            notify_staging_releasing();
+            m_stagingVirtualSlot.store(-1, std::memory_order_release);
             m_headlessAutoVirt = false;
             bool restored = restore_all_displays_locked(errOut, m_savedPhys.empty());
             m_arOnlyMode.store(false);
@@ -1232,6 +1449,8 @@ public:
     }
 
     bool disconnect_to_normal_physical(std::string& errOut) {
+        notify_staging_releasing();
+        m_stagingVirtualSlot.store(-1, std::memory_order_release);
         ScreenToolsManager::instance().clear_blackout();
         bool ok = true;
         if (m_arOnlyMode.load()) {
@@ -1576,7 +1795,19 @@ private:
                 vddPaths.push_back(p);
             }
         }
-        std::sort(vddPaths.begin(), vddPaths.end(), [](const DISPLAYCONFIG_PATH_INFO& a, const DISPLAYCONFIG_PATH_INFO& b) {
+        const int curStaging = m_stagingVirtualSlot.load(std::memory_order_acquire);
+        auto availVddTargets = collect_sorted_vdd_targets();
+        auto isStagingPath = [&](const DISPLAYCONFIG_PATH_INFO& p) -> bool {
+            if (curStaging < 0 || static_cast<size_t>(curStaging) >= availVddTargets.size()) return false;
+            const auto& st = availVddTargets[static_cast<size_t>(curStaging)];
+            return p.targetInfo.adapterId.HighPart == st.adapter_high &&
+                   p.targetInfo.adapterId.LowPart == st.adapter_low &&
+                   p.targetInfo.id == st.target_id;
+        };
+        std::sort(vddPaths.begin(), vddPaths.end(), [&](const DISPLAYCONFIG_PATH_INFO& a, const DISPLAYCONFIG_PATH_INFO& b) {
+            const bool aStg = isStagingPath(a);
+            const bool bStg = isStagingPath(b);
+            if (aStg != bStg) return !aStg; // non-staging first, staging last
             return a.targetInfo.id < b.targetInfo.id;
         });
 
@@ -1584,18 +1815,34 @@ private:
         std::set<std::pair<AdapterKey, UINT32>> seenTargets;
         std::vector<DISPLAYCONFIG_PATH_INFO> keptPaths;
         std::vector<DISPLAYCONFIG_MODE_INFO> keptModes;
+        std::vector<RECT> userRects;
         LONG nextX = 0;
         for (auto p : vddPaths) {
             AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
             if (!seenTargets.insert({ tak, p.targetInfo.id }).second) continue;
 
+            const bool isStg = isStagingPath(p);
             UINT32 sIdx = p.sourceInfo.modeInfoIdx;
             if (sIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && sIdx < modes.size() &&
                 modes[sIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
                 DISPLAYCONFIG_MODE_INFO sm = modes[sIdx];
-                sm.sourceMode.position.x = nextX;
-                sm.sourceMode.position.y = 0;
-                nextX += static_cast<LONG>(sm.sourceMode.width);
+                if (isStg) {
+                    LONG stgX = nextX;
+                    LONG stgY = 0;
+                    compute_staging_corner_pos(userRects, stgX, stgY);
+                    sm.sourceMode.position.x = stgX;
+                    sm.sourceMode.position.y = stgY;
+                } else {
+                    sm.sourceMode.position.x = nextX;
+                    sm.sourceMode.position.y = 0;
+                    userRects.push_back(RECT{
+                        nextX,
+                        0,
+                        nextX + static_cast<LONG>(sm.sourceMode.width),
+                        static_cast<LONG>(sm.sourceMode.height)
+                    });
+                    nextX += static_cast<LONG>(sm.sourceMode.width);
+                }
                 p.sourceInfo.modeInfoIdx = static_cast<UINT32>(keptModes.size());
                 keptModes.push_back(sm);
             } else {
@@ -1716,6 +1963,7 @@ private:
             return false;
         }
         paths.resize(numPaths);
+        modes.resize(numModes);
 
         // Collect all unique available MttVDD target IDs sorted ascending
         using AdapterKey = std::pair<LONG, DWORD>;
@@ -1749,9 +1997,13 @@ private:
             sanitizedSlots.insert(0);
         }
 
+        const int curStaging = m_stagingVirtualSlot.load(std::memory_order_acquire);
         std::map<AdapterKey, std::set<UINT32>> usedSources;
         std::set<std::pair<AdapterKey, UINT32>> activeTargets;
         std::vector<DISPLAYCONFIG_PATH_INFO> desired;
+        std::vector<int> desiredVirtSlot; // -1 for physical, >=0 for virtual slot
+        std::vector<bool> desiredWasActive;
+        std::vector<UINT32> desiredOldSourceModeIdx;
         int physInDesired = 0;
 
         // Keep active physical paths if not in AR-Only Mode
@@ -1763,32 +2015,69 @@ private:
                     if (!activeTargets.count({ tak, p.targetInfo.id }) && !usedSources[sak].count(p.sourceInfo.id)) {
                         usedSources[sak].insert(p.sourceInfo.id);
                         activeTargets.insert({ tak, p.targetInfo.id });
+                        UINT32 oldSIdx = p.sourceInfo.modeInfoIdx;
                         p.flags = DISPLAYCONFIG_PATH_ACTIVE;
                         p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
                         p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
                         desired.push_back(p);
+                        desiredVirtSlot.push_back(-1);
+                        desiredWasActive.push_back(true);
+                        desiredOldSourceModeIdx.push_back(oldSIdx);
                         physInDesired++;
                     }
                 }
             }
         }
 
+        // Order slots so non-staging virtual monitors are laid out before the staging slot.
+        std::vector<int> orderedSlots;
+        orderedSlots.reserve(sanitizedSlots.size());
+        for (int s : sanitizedSlots) {
+            if (s != curStaging) orderedSlots.push_back(s);
+        }
+        if (curStaging >= 0 && sanitizedSlots.count(curStaging)) {
+            orderedSlots.push_back(curStaging);
+        }
+
         // Activate exact requested virtual target slots (pure CCD toggle, zero driver restart)
-        for (int slotIdx : sanitizedSlots) {
+        for (int slotIdx : orderedSlots) {
             const auto& vTarget = availVddTargets[static_cast<size_t>(slotIdx)];
-            for (auto p : paths) {
+            const DISPLAYCONFIG_PATH_INFO* preferred = nullptr;
+            const DISPLAYCONFIG_PATH_INFO* fallback = nullptr;
+            for (const auto& p : paths) {
                 AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
                 if (tak != vTarget.first || p.targetInfo.id != vTarget.second) continue;
                 AdapterKey sak{ p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart };
                 if (usedSources[sak].count(p.sourceInfo.id)) continue;
-                usedSources[sak].insert(p.sourceInfo.id);
-                activeTargets.insert(vTarget);
-                p.flags = DISPLAYCONFIG_PATH_ACTIVE;
-                p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                desired.push_back(p);
-                break;
+                if (p.sourceInfo.id == static_cast<UINT32>(slotIdx)) {
+                    preferred = &p;
+                    break;
+                }
+                if (!fallback) fallback = &p;
             }
+            const DISPLAYCONFIG_PATH_INFO* chosenPtr = preferred ? preferred : fallback;
+            if (!chosenPtr) continue;
+            DISPLAYCONFIG_PATH_INFO p = *chosenPtr;
+            AdapterKey sak{ p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart };
+            usedSources[sak].insert(p.sourceInfo.id);
+            activeTargets.insert(vTarget);
+            const bool wasActive = (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+            UINT32 oldSIdx = p.sourceInfo.modeInfoIdx;
+            if (!wasActive) {
+                p.sourceInfo.statusFlags = 0;
+                p.targetInfo.statusFlags = 0;
+                p.targetInfo.refreshRate = { 0, 0 };
+                p.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+                p.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
+                p.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+            }
+            p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+            p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            desired.push_back(p);
+            desiredVirtSlot.push_back(slotIdx);
+            desiredWasActive.push_back(wasActive);
+            desiredOldSourceModeIdx.push_back(oldSIdx);
         }
 
         if (desired.empty()) {
@@ -1798,10 +2087,23 @@ private:
                 for (auto p : paths) {
                     AdapterKey tak{ p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart };
                     if (tak != vTarget.first || p.targetInfo.id != vTarget.second) continue;
+                    const bool wasActive = (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+                    UINT32 oldSIdx = p.sourceInfo.modeInfoIdx;
+                    if (!wasActive) {
+                        p.sourceInfo.statusFlags = 0;
+                        p.targetInfo.statusFlags = 0;
+                        p.targetInfo.refreshRate = { 0, 0 };
+                        p.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+                        p.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
+                        p.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+                    }
                     p.flags = DISPLAYCONFIG_PATH_ACTIVE;
                     p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
                     p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
                     desired.push_back(p);
+                    desiredVirtSlot.push_back(0);
+                    desiredWasActive.push_back(wasActive);
+                    desiredOldSourceModeIdx.push_back(oldSIdx);
                     sanitizedSlots.insert(0);
                     break;
                 }
@@ -1811,16 +2113,104 @@ private:
             }
         }
 
+        // Build explicit source modes so newly activated virtual displays commit cleanly
+        // (and the staging monitor is placed directly at the non-snag corner).
+        std::vector<DISPLAYCONFIG_MODE_INFO> outModes;
+        outModes.reserve(desired.size());
+        std::vector<RECT> userRects;
+        bool canUseExplicitModes = true;
+        LONG nextVirtX = 0;
+        LONG maxUserRight = 0;
+
+        for (size_t i = 0; i < desired.size(); ++i) {
+            if (desiredVirtSlot[i] >= 0) continue;
+            UINT32 oldSIdx = desiredOldSourceModeIdx[i];
+            if (oldSIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && oldSIdx < modes.size() &&
+                modes[oldSIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                DISPLAYCONFIG_MODE_INFO sm = modes[oldSIdx];
+                desired[i].sourceInfo.modeInfoIdx = static_cast<UINT32>(outModes.size());
+                outModes.push_back(sm);
+                RECT rr{
+                    sm.sourceMode.position.x,
+                    sm.sourceMode.position.y,
+                    sm.sourceMode.position.x + static_cast<LONG>(sm.sourceMode.width),
+                    sm.sourceMode.position.y + static_cast<LONG>(sm.sourceMode.height)
+                };
+                userRects.push_back(rr);
+                maxUserRight = std::max(maxUserRight, rr.right);
+            } else {
+                canUseExplicitModes = false;
+            }
+        }
+        if (physInDesired > 0) {
+            nextVirtX = maxUserRight;
+        }
+
+        for (size_t i = 0; i < desired.size(); ++i) {
+            const int slotIdx = desiredVirtSlot[i];
+            if (slotIdx < 0) continue;
+            DISPLAYCONFIG_MODE_INFO sm{};
+            sm.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+            sm.id = desired[i].sourceInfo.id;
+            sm.adapterId = desired[i].sourceInfo.adapterId;
+            UINT32 oldSIdx = desiredOldSourceModeIdx[i];
+            if (desiredWasActive[i] && oldSIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+                oldSIdx < modes.size() && modes[oldSIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                sm.sourceMode.width = modes[oldSIdx].sourceMode.width;
+                sm.sourceMode.height = modes[oldSIdx].sourceMode.height;
+                sm.sourceMode.pixelFormat = modes[oldSIdx].sourceMode.pixelFormat;
+            } else {
+                const VirtualModeSpec spec = (slotIdx >= 0 && slotIdx < 4) ? m_virtualSlots[slotIdx] : VirtualModeSpec{};
+                sm.sourceMode.width = static_cast<UINT32>(spec.width >= 640 ? spec.width : 1920);
+                sm.sourceMode.height = static_cast<UINT32>(spec.height >= 480 ? spec.height : 1080);
+                sm.sourceMode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_32BPP;
+            }
+
+            if (slotIdx == curStaging) {
+                LONG stgX = nextVirtX;
+                LONG stgY = 0;
+                compute_staging_corner_pos(userRects, stgX, stgY);
+                sm.sourceMode.position.x = stgX;
+                sm.sourceMode.position.y = stgY;
+            } else {
+                sm.sourceMode.position.x = nextVirtX;
+                sm.sourceMode.position.y = 0;
+                userRects.push_back(RECT{
+                    nextVirtX,
+                    0,
+                    nextVirtX + static_cast<LONG>(sm.sourceMode.width),
+                    static_cast<LONG>(sm.sourceMode.height)
+                });
+                nextVirtX += static_cast<LONG>(sm.sourceMode.width);
+            }
+            desired[i].sourceInfo.modeInfoIdx = static_cast<UINT32>(outModes.size());
+            outModes.push_back(sm);
+        }
+
         int count = static_cast<int>(sanitizedSlots.size());
         UINT32 sdcFlags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
         if (m_arOnlyMode.load() && count >= 1) {
             sdcFlags |= SDC_SAVE_TO_DATABASE;
         }
-        LONG rc = SetDisplayConfig(
-            static_cast<UINT32>(desired.size()), desired.data(),
-            0, nullptr,
-            sdcFlags
-        );
+        LONG rc = ERROR_INVALID_PARAMETER;
+        if (canUseExplicitModes && outModes.size() == desired.size()) {
+            rc = SetDisplayConfig(
+                static_cast<UINT32>(desired.size()), desired.data(),
+                static_cast<UINT32>(outModes.size()), outModes.data(),
+                sdcFlags
+            );
+        }
+        if (rc != ERROR_SUCCESS) {
+            for (auto& p : desired) {
+                p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            }
+            rc = SetDisplayConfig(
+                static_cast<UINT32>(desired.size()), desired.data(),
+                0, nullptr,
+                sdcFlags
+            );
+        }
         if (rc != ERROR_SUCCESS) {
             errOut = "set_display_config_vcount_failed_" + std::to_string(rc);
             return false;
@@ -1855,14 +2245,16 @@ private:
                 }
             }
         }
-        m_activeVirtualSlots = sanitizedSlots;
-        m_desiredVirtualCount = count;
         reapply_saved_layout_if_any_locked();
         if (anyResChanged) {
             recompact_layout_after_resize_locked();
         }
+        auto actualSlots = detect_active_virtual_slots_locked(enumerate_monitors());
+        m_activeVirtualSlots = actualSlots;
+        m_desiredVirtualCount = static_cast<int>(actualSlots.size());
         bump_topology_epoch();
-        DESK2XR_LOG_INFO("[display] Virtual monitor count set to %d via CCD", count);
+        DESK2XR_LOG_INFO("[display] Virtual monitor count set via CCD (requested=%d active=%zu)",
+                         count, actualSlots.size());
         return true;
     }
 
@@ -2998,11 +3390,18 @@ private:
     void reapply_saved_layout_if_any_locked() {
         if (m_savedLayoutById.empty()) return;
         auto mons = enumerate_monitors();
-        if (mons.size() <= 1) return;
+        const std::string stagingId = staging_monitor_id();
+        std::vector<MonitorSource> userMons;
+        userMons.reserve(mons.size());
+        for (const auto& m : mons) {
+            if (!stagingId.empty() && m.id == stagingId) continue;
+            userMons.push_back(m);
+        }
+        if (userMons.size() <= 1) return;
         int matched = 0;
         std::vector<SolvedMonitorRect> req;
-        req.reserve(mons.size());
-        for (const auto& m : mons) {
+        req.reserve(userMons.size());
+        for (const auto& m : userMons) {
             SolvedMonitorRect sr;
             sr.id = m.id;
             sr.device_name = m.device_name;
@@ -3024,6 +3423,89 @@ private:
         auto solved = solve_connected_monitor_layout(std::move(req));
         std::string err;
         apply_solved_layout_locked(solved, err);
+        if (!stagingId.empty()) {
+            position_staging_monitor_at_corner_locked();
+        }
+    }
+
+    void notify_staging_releasing() {
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lk(m_stagingCbMtx);
+            cb = m_onStagingReleasingCb;
+        }
+        if (cb) {
+            cb();
+        }
+    }
+
+    void position_staging_monitor_at_corner_locked() {
+        const std::string stagingId = staging_monitor_id();
+        if (stagingId.empty()) return;
+        auto mons = enumerate_monitors();
+        const MonitorSource* stagingMon = nullptr;
+        std::vector<RECT> userMonRects;
+        for (const auto& m : mons) {
+            if (m.id == stagingId) {
+                stagingMon = &m;
+                continue;
+            }
+            userMonRects.push_back(m.rect);
+        }
+        LONG wantX = 0;
+        LONG wantY = 0;
+        if (!stagingMon || !compute_staging_corner_pos(userMonRects, wantX, wantY)) return;
+        if (stagingMon->rect.left == wantX && stagingMon->rect.top == wantY) return;
+
+        // Always reposition via pure CCD SetDisplayConfig (never legacy GDI ChangeDisplaySettingsExW
+        // with DM_POSITION only, which can detach IddCx virtual displays absent from GDI registry).
+        UINT32 numPaths = 0, numModes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+            return;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+            return;
+        }
+        paths.resize(numPaths);
+        modes.resize(numModes);
+
+        const std::wstring stagingDevW = utf8_to_wide(stagingMon->device_name);
+        bool updated = false;
+        for (const auto& p : paths) {
+            if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) continue;
+            UINT32 sIdx = p.sourceInfo.modeInfoIdx;
+            if (sIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || sIdx >= modes.size()) continue;
+            if (modes[sIdx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME sname{};
+            sname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            sname.header.size = sizeof(sname);
+            sname.header.adapterId = p.sourceInfo.adapterId;
+            sname.header.id = p.sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&sname.header) != ERROR_SUCCESS) continue;
+            if (_wcsicmp(sname.viewGdiDeviceName, stagingDevW.c_str()) == 0) {
+                modes[sIdx].sourceMode.position.x = wantX;
+                modes[sIdx].sourceMode.position.y = wantY;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) return;
+        LONG rc = SetDisplayConfig(
+            static_cast<UINT32>(paths.size()), paths.data(),
+            static_cast<UINT32>(modes.size()), modes.data(),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE
+        );
+        if (rc != ERROR_SUCCESS) {
+            rc = SetDisplayConfig(
+                static_cast<UINT32>(paths.size()), paths.data(),
+                static_cast<UINT32>(modes.size()), modes.data(),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
+            );
+        }
+        DESK2XR_LOG_INFO("[display] Positioned staging monitor %s at (%ld,%ld) via CCD (rc=%ld)",
+                         stagingId.c_str(), wantX, wantY, rc);
     }
 
     std::string m_dataDir;
@@ -3032,6 +3514,9 @@ private:
     std::function<size_t()> m_activeStreamsFn;
     std::mutex m_shutdownCbMtx;
     std::function<void(bool, bool)> m_onShutdownCb;
+    std::mutex m_stagingCbMtx;
+    std::function<void()> m_onStagingReleasingCb;
+    std::atomic<int> m_stagingVirtualSlot{ -1 };
     std::mutex m_healthCbMtx;
     std::function<DisplayStreamHealthSnapshot()> m_healthProbeFn;
     std::function<void(const char*)> m_onSafetyFallbackFn;

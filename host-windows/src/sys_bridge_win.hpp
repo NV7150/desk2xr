@@ -81,7 +81,7 @@ struct SysDesktopShmHeader {
 
 struct SysInputMsg {
     uint32_t magic;
-    uint32_t cmd; // 1 = SendInput batch, 2 = SetForegroundWindow, 3 = Duplicate SHM handle, 4 = Launch UIAccess blackout helper, 5 = SetWindowPos move/resize
+    uint32_t cmd; // 1 = SendInput batch, 2 = SetForegroundWindow (optional protected HWNDs packed in inputs[]), 3 = Duplicate SHM handle, 4 = Launch UIAccess blackout helper, 5 = SetWindowPos move/resize/optional z-order, 6 = Launch UIAccess input hook helper
     uint64_t hwndVal;
     uint32_t count;
     uint32_t reserved;
@@ -191,29 +191,65 @@ inline void map_norm_through_letterbox_to_rect(
     outCapNormY = std::clamp((py - static_cast<float>(viewport.top)) / static_cast<float>(vpH), 0.0f, 1.0f);
 }
 
-inline bool is_hwnd_elevated(HWND hw) {
-    if (!hw || !IsWindow(hw)) return false;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hw, &pid);
+inline bool is_pid_uipi_protected(DWORD pid) {
     if (pid == 0 || pid == GetCurrentProcessId()) return false;
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hProc) {
         return GetLastError() == ERROR_ACCESS_DENIED;
     }
     HANDLE hTok = nullptr;
-    bool elevated = false;
+    bool protectedProc = false;
     if (OpenProcessToken(hProc, TOKEN_QUERY, &hTok)) {
         TOKEN_ELEVATION te{};
         DWORD cb = 0;
-        if (GetTokenInformation(hTok, TokenElevation, &te, sizeof(te), &cb)) {
-            elevated = (te.TokenIsElevated != 0);
+        if (GetTokenInformation(hTok, TokenElevation, &te, sizeof(te), &cb) && te.TokenIsElevated != 0) {
+            protectedProc = true;
+        }
+        if (!protectedProc) {
+            DWORD uiAcc = 0;
+            cb = 0;
+            if (GetTokenInformation(hTok, TokenUIAccess, &uiAcc, sizeof(uiAcc), &cb) && uiAcc != 0) {
+                protectedProc = true;
+            }
+        }
+        if (!protectedProc) {
+            alignas(TOKEN_MANDATORY_LABEL) uint8_t ilBuf[256]{};
+            cb = 0;
+            if (GetTokenInformation(hTok, TokenIntegrityLevel, ilBuf, sizeof(ilBuf), &cb)) {
+                const auto* tml = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(ilBuf);
+                if (tml->Label.Sid && IsValidSid(tml->Label.Sid)) {
+                    PUCHAR subCnt = GetSidSubAuthorityCount(tml->Label.Sid);
+                    if (subCnt && *subCnt > 0) {
+                        DWORD rid = *GetSidSubAuthority(tml->Label.Sid, static_cast<DWORD>(*subCnt - 1));
+                        if (rid > SECURITY_MANDATORY_MEDIUM_RID) {
+                            protectedProc = true;
+                        }
+                    }
+                }
+            }
         }
         CloseHandle(hTok);
     } else if (GetLastError() == ERROR_ACCESS_DENIED) {
-        elevated = true;
+        protectedProc = true;
     }
     CloseHandle(hProc);
-    return elevated;
+    return protectedProc;
+}
+
+inline bool evaluate_point_or_cursor_or_fg_uipi(
+    bool secureActive,
+    bool fgProtected,
+    bool destProtected,
+    bool curCursorProtected
+) {
+    return secureActive || fgProtected || destProtected || curCursorProtected;
+}
+
+inline bool is_hwnd_elevated(HWND hw) {
+    if (!hw || !IsWindow(hw)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hw, &pid);
+    return is_pid_uipi_protected(pid);
 }
 
 class HwndElevationCache {
@@ -272,24 +308,7 @@ private:
     };
 
     static bool query_pid_elevated(DWORD pid) {
-        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!hProc) {
-            return GetLastError() == ERROR_ACCESS_DENIED;
-        }
-        HANDLE hTok = nullptr;
-        bool elevated = false;
-        if (OpenProcessToken(hProc, TOKEN_QUERY, &hTok)) {
-            TOKEN_ELEVATION te{};
-            DWORD cb = 0;
-            if (GetTokenInformation(hTok, TokenElevation, &te, sizeof(te), &cb)) {
-                elevated = (te.TokenIsElevated != 0);
-            }
-            CloseHandle(hTok);
-        } else if (GetLastError() == ERROR_ACCESS_DENIED) {
-            elevated = true;
-        }
-        CloseHandle(hProc);
-        return elevated;
+        return is_pid_uipi_protected(pid);
     }
 
     std::mutex m_mtx;
@@ -353,15 +372,31 @@ public:
     }
 
     bool is_point_or_fg_elevated(int px, int py) {
-        if (is_secure_desktop_active()) return true;
+        const bool secActive = is_secure_desktop_active();
+        if (secActive) return true;
         HWND fg = GetForegroundWindow();
-        if (is_hwnd_elevated_cached(fg)) return true;
+        const bool fgProt = is_hwnd_elevated_cached(fg);
+        if (evaluate_point_or_cursor_or_fg_uipi(secActive, fgProt, false, false)) return true;
+
+        HWND destTarget = nullptr;
         POINT pt{ px, py };
         HWND atPt = WindowFromPoint(pt);
         if (atPt) {
             HWND root = GetAncestor(atPt, GA_ROOT);
-            HWND target = root ? root : atPt;
-            if (target != fg && is_hwnd_elevated_cached(target)) return true;
+            destTarget = root ? root : atPt;
+            if (destTarget != fg && is_hwnd_elevated_cached(destTarget)) return true;
+        }
+
+        POINT curPt{};
+        if (GetCursorPos(&curPt)) {
+            HWND atCur = WindowFromPoint(curPt);
+            if (atCur) {
+                HWND curRoot = GetAncestor(atCur, GA_ROOT);
+                HWND curTarget = curRoot ? curRoot : atCur;
+                if (curTarget != fg && curTarget != destTarget && is_hwnd_elevated_cached(curTarget)) {
+                    return true;
+                }
+            }
         }
         return false;
     }
@@ -385,13 +420,23 @@ public:
         return true;
     }
 
-    bool focus_window(HWND hw) {
+    bool focus_window(HWND hw, const std::vector<HWND>& protectedStreamHwnds = {}) {
         if (!hw) return false;
         std::lock_guard<std::mutex> lk(m_mtx);
         SysInputMsg msg{};
         msg.magic = SYS_INPUT_MAGIC;
         msg.cmd = 2;
         msg.hwndVal = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hw));
+        static_assert(sizeof(msg.inputs) >= 16u * sizeof(uint64_t), "SysInputMsg::inputs must hold 16 HWNDs");
+        uint32_t packed = 0;
+        uint8_t* raw = reinterpret_cast<uint8_t*>(msg.inputs);
+        for (HWND ph : protectedStreamHwnds) {
+            if (!ph || packed >= 16u) continue;
+            uint64_t hv = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ph));
+            std::memcpy(raw + static_cast<size_t>(packed) * sizeof(uint64_t), &hv, sizeof(uint64_t));
+            packed++;
+        }
+        msg.count = packed;
         return transact_msg_locked(msg);
     }
 
@@ -403,12 +448,21 @@ public:
         return transact_msg_locked(msg);
     }
 
+    bool request_uiaccess_input_hook() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        SysInputMsg msg{};
+        msg.magic = SYS_INPUT_MAGIC;
+        msg.cmd = 6;
+        return transact_msg_locked(msg);
+    }
+
     bool set_window_pos(HWND hw, int x, int y, int cx, int cy, UINT uFlags) {
         if (!hw) return false;
         std::lock_guard<std::mutex> lk(m_mtx);
         SysInputMsg msg{};
         msg.magic = SYS_INPUT_MAGIC;
         msg.cmd = 5;
+        msg.count = 0;
         msg.hwndVal = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hw));
         msg.reserved = static_cast<uint32_t>(uFlags);
         msg.inputs[0].type = INPUT_MOUSE;
@@ -417,6 +471,35 @@ public:
         msg.inputs[1].type = INPUT_MOUSE;
         msg.inputs[1].mi.dx = cx;
         msg.inputs[1].mi.dy = cy;
+        return transact_msg_locked(msg);
+    }
+
+    bool set_window_pos_z(HWND hw, HWND insertAfter, int x, int y, int cx, int cy, UINT uFlags) {
+        if (!hw) return false;
+        std::lock_guard<std::mutex> lk(m_mtx);
+        SysInputMsg msg{};
+        msg.magic = SYS_INPUT_MAGIC;
+        msg.cmd = 5;
+        msg.count = 2;
+        msg.hwndVal = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hw));
+        msg.reserved = static_cast<uint32_t>(uFlags);
+        msg.inputs[0].type = INPUT_MOUSE;
+        msg.inputs[0].mi.dx = x;
+        msg.inputs[0].mi.dy = y;
+        msg.inputs[1].type = INPUT_MOUSE;
+        msg.inputs[1].mi.dx = cx;
+        msg.inputs[1].mi.dy = cy;
+        DWORD zCode = 0;
+        if (insertAfter == HWND_TOP) zCode = 1;
+        else if (insertAfter == HWND_BOTTOM) zCode = 2;
+        else if (insertAfter == HWND_NOTOPMOST) zCode = 3;
+        else if (insertAfter == HWND_TOPMOST) zCode = 4;
+        else if (insertAfter != nullptr) {
+            zCode = 5;
+            uint64_t iaVal = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(insertAfter));
+            std::memcpy(&msg.inputs[2].mi.dx, &iaVal, sizeof(uint64_t));
+        }
+        msg.inputs[2].mi.dwFlags = zCode;
         return transact_msg_locked(msg);
     }
 
@@ -924,6 +1007,86 @@ inline bool launch_uiaccess_blackout_for_client(HANDLE hClientProc, ULONG client
     return true;
 }
 
+inline bool launch_uiaccess_input_hook_for_client(HANDLE hClientProc, ULONG clientPid) {
+    if (!hClientProc || clientPid == 0) return false;
+
+    wchar_t selfPath[MAX_PATH * 2]{};
+    DWORD n = GetModuleFileNameW(nullptr, selfPath, ARRAYSIZE(selfPath));
+    if (n == 0 || n >= ARRAYSIZE(selfPath)) return false;
+
+    HANDLE hSelfTok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hSelfTok)) {
+        enable_privilege_on_process_token(hSelfTok, L"SeTcbPrivilege");
+        enable_privilege_on_process_token(hSelfTok, L"SeAssignPrimaryTokenPrivilege");
+        enable_privilege_on_process_token(hSelfTok, L"SeIncreaseQuotaPrivilege");
+        CloseHandle(hSelfTok);
+    }
+
+    HANDLE hUserTok = nullptr;
+    if (!OpenProcessToken(hClientProc, TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY, &hUserTok)) {
+        DESK2XR_LOG_WARN("[sys_bridge] OpenProcessToken(input-hook client pid=%lu) failed err=%lu",
+                         static_cast<unsigned long>(clientPid), GetLastError());
+        return false;
+    }
+
+    HANDLE hUiTok = nullptr;
+    BOOL dupOk = DuplicateTokenEx(hUserTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &hUiTok);
+    DWORD dupErr = GetLastError();
+    CloseHandle(hUserTok);
+    if (!dupOk || !hUiTok) {
+        DESK2XR_LOG_WARN("[sys_bridge] DuplicateTokenEx(input-hook client pid=%lu) failed err=%lu",
+                         static_cast<unsigned long>(clientPid), dupErr);
+        return false;
+    }
+
+    DWORD uiAccess = 1;
+    if (!SetTokenInformation(hUiTok, TokenUIAccess, &uiAccess, sizeof(uiAccess))) {
+        DESK2XR_LOG_WARN("[sys_bridge] SetTokenInformation(TokenUIAccess for input-hook) failed err=%lu", GetLastError());
+        CloseHandle(hUiTok);
+        return false;
+    }
+
+    SID_IDENTIFIER_AUTHORITY sia = SECURITY_MANDATORY_LABEL_AUTHORITY;
+    PSID highSid = nullptr;
+    if (AllocateAndInitializeSid(&sia, 1, SECURITY_MANDATORY_HIGH_RID, 0, 0, 0, 0, 0, 0, 0, &highSid) && highSid) {
+        DWORD sidLen = GetLengthSid(highSid);
+        std::vector<uint8_t> tmlBuf(sizeof(TOKEN_MANDATORY_LABEL) + sidLen, 0u);
+        auto* tml = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(tmlBuf.data());
+        tml->Label.Attributes = SE_GROUP_INTEGRITY;
+        PSID sidCopy = reinterpret_cast<PSID>(tmlBuf.data() + sizeof(TOKEN_MANDATORY_LABEL));
+        CopySid(sidLen, sidCopy, highSid);
+        tml->Label.Sid = sidCopy;
+        if (!SetTokenInformation(hUiTok, TokenIntegrityLevel, tml, static_cast<DWORD>(tmlBuf.size()))) {
+            DESK2XR_LOG_WARN("[sys_bridge] SetTokenInformation(TokenIntegrityLevel=HIGH for input-hook) failed err=%lu",
+                             GetLastError());
+        }
+        FreeSid(highSid);
+    }
+
+    std::wstring cmdLine = L"\"" + std::wstring(selfPath, n) + L"\" --uiaccess-input-hook " +
+                           std::to_wstring(static_cast<unsigned long>(clientPid));
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    wchar_t desk[] = L"winsta0\\default";
+    si.lpDesktop = desk;
+    PROCESS_INFORMATION pi{};
+    BOOL launched = CreateProcessAsUserW(
+        hUiTok, selfPath, cmdLine.data(), nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi
+    );
+    DWORD createErr = GetLastError();
+    CloseHandle(hUiTok);
+    if (!launched) {
+        DESK2XR_LOG_WARN("[sys_bridge] CreateProcessAsUserW(--uiaccess-input-hook) failed err=%lu", createErr);
+        return false;
+    }
+    DESK2XR_LOG_INFO("[sys_bridge] Launched uiaccess-input-hook helper for host pid=%lu (helper_pid=%lu)",
+                     static_cast<unsigned long>(clientPid), static_cast<unsigned long>(pi.dwProcessId));
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 inline RECT query_hwnd_visible_rect(HWND hw) {
     RECT rc{};
     if (!hw || !IsWindow(hw)) return rc;
@@ -1027,7 +1190,72 @@ inline bool is_hwnd_above_target_in_z_order(HWND cand, HWND focusHwnd, HWND targ
     return false;
 }
 
-inline void demote_occluding_topmost_above_target(HWND focusHwnd, bool minimizeStubbornPostRaise) {
+inline bool find_non_overlapping_relocate_pos(
+    HWND occ,
+    const RECT& protectRc,
+    HMONITOR focusMon,
+    int& outX,
+    int& outY
+) {
+    RECT occOuter{};
+    if (!GetWindowRect(occ, &occOuter)) return false;
+    const RECT occVis = query_hwnd_visible_rect(occ);
+    const int ow = std::max<int>(1, static_cast<int>(occVis.right - occVis.left));
+    const int oh = std::max<int>(1, static_cast<int>(occVis.bottom - occVis.top));
+    const int dxLeft = static_cast<int>(occOuter.left - occVis.left);
+    const int dyTop = static_cast<int>(occOuter.top - occVis.top);
+
+    std::vector<std::pair<HMONITOR, RECT>> works;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) -> BOOL {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hm, &mi) && mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top) {
+            reinterpret_cast<std::vector<std::pair<HMONITOR, RECT>>*>(lp)->emplace_back(hm, mi.rcWork);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&works));
+
+    // Prefer another active monitor that does not contain the focused window.
+    for (const auto& [hm, wr] : works) {
+        if (hm == focusMon) continue;
+        RECT cand{ wr.left, wr.top, wr.left + ow, wr.top + oh };
+        RECT inter{};
+        if (!IntersectRect(&inter, &cand, &protectRc)) {
+            outX = static_cast<int>(wr.left) + dxLeft;
+            outY = static_cast<int>(wr.top) + dyTop;
+            return true;
+        }
+    }
+    // Fall back to a non-overlapping free region on the same monitor if one fits.
+    for (const auto& [hm, wr] : works) {
+        if (hm != focusMon) continue;
+        const int maxX = static_cast<int>(wr.right) - ow;
+        const int maxY = static_cast<int>(wr.bottom) - oh;
+        const int cands[4][2] = {
+            { static_cast<int>(protectRc.right) + 8, static_cast<int>(wr.top) },
+            { static_cast<int>(protectRc.left) - ow - 8, static_cast<int>(wr.top) },
+            { static_cast<int>(wr.left), static_cast<int>(protectRc.bottom) + 8 },
+            { static_cast<int>(wr.left), static_cast<int>(protectRc.top) - oh - 8 },
+        };
+        for (const auto& c : cands) {
+            if (c[0] < wr.left || c[0] > maxX || c[1] < wr.top || c[1] > maxY) continue;
+            RECT cand{ c[0], c[1], c[0] + ow, c[1] + oh };
+            RECT inter{};
+            if (!IntersectRect(&inter, &cand, &protectRc)) {
+                outX = c[0] + dxLeft;
+                outY = c[1] + dyTop;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline void demote_occluding_topmost_above_target(
+    HWND focusHwnd,
+    bool minimizeStubbornPostRaise,
+    const std::vector<HWND>* protectedStreamHwnds = nullptr
+) {
     if (!focusHwnd || !IsWindow(focusHwnd)) return;
     HWND targetRoot = GetAncestor(focusHwnd, GA_ROOT);
     if (!targetRoot) targetRoot = focusHwnd;
@@ -1066,6 +1294,17 @@ inline void demote_occluding_topmost_above_target(HWND focusHwnd, bool minimizeS
         occluders.push_back(cur);
     }
 
+    auto isProtected = [&](HWND hw) -> bool {
+        if (!protectedStreamHwnds || protectedStreamHwnds->empty()) return false;
+        HWND r = GetAncestor(hw, GA_ROOT);
+        if (!r) r = hw;
+        for (HWND p : *protectedStreamHwnds) {
+            if (p && (p == hw || p == r)) return true;
+        }
+        return false;
+    };
+    HMONITOR focusMon = MonitorFromWindow(targetRoot, MONITOR_DEFAULTTONEAREST);
+
     for (HWND occ : occluders) {
         if (!IsWindow(occ) || IsIconic(occ)) continue;
         const bool occIsTopmost = ((GetWindowLongPtrW(occ, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
@@ -1084,6 +1323,25 @@ inline void demote_occluding_topmost_above_target(HWND focusHwnd, bool minimizeS
             if (is_hwnd_above_target_in_z_order(occ, focusHwnd, targetRoot)) {
                 wchar_t clsBuf[64]{};
                 GetClassNameW(occ, clsBuf, ARRAYSIZE(clsBuf));
+                if (isProtected(occ)) {
+                    int dstX = 0, dstY = 0;
+                    if (find_non_overlapping_relocate_pos(occ, protectRc, focusMon, dstX, dstY)) {
+                        const UINT asyncFlag = IsHungAppWindow(occ) ? SWP_ASYNCWINDOWPOS : 0u;
+                        SetWindowPos(occ, nullptr, dstX, dstY, 0, 0,
+                                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | asyncFlag);
+                        if (HostLogger::instance().should_log_throttled("sys_reloc_occ:" + std::to_string(reinterpret_cast<uintptr_t>(occ)), 1500)) {
+                            DESK2XR_LOG_INFO("[sys_bridge] Relocated protected streamed occluder hwnd=0x%llX cls='%s' to (%d,%d) instead of minimizing",
+                                             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(occ)),
+                                             wide_to_utf8(clsBuf).c_str(), dstX, dstY);
+                        }
+                        continue;
+                    }
+                    if (HostLogger::instance().should_log_throttled("sys_min_protected_occ:" + std::to_string(reinterpret_cast<uintptr_t>(occ)), 2000)) {
+                        DESK2XR_LOG_INFO("[sys_bridge] No free monitor/region for protected topmost occluder hwnd=0x%llX cls='%s'; minimizing to prevent click absorption",
+                                         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(occ)),
+                                         wide_to_utf8(clsBuf).c_str());
+                    }
+                }
                 ShowWindowAsync(occ, SW_MINIMIZE);
                 if (HostLogger::instance().should_log_throttled("sys_min_occ:" + std::to_string(reinterpret_cast<uintptr_t>(occ)), 1500)) {
                     DESK2XR_LOG_INFO("[sys_bridge] Minimized stubborn occluder hwnd=0x%llX cls='%s' above target=0x%llX (likely ZBID_UIACCESS/elevated topmost)",
@@ -1226,7 +1484,18 @@ private:
                         for (int waitIdx = 0; waitIdx < 9 && IsIconic(targetRoot); ++waitIdx) {
                             Sleep(5);
                         }
-                        demote_occluding_topmost_above_target(hw, /*minimizeStubbornPostRaise=*/false);
+                        std::vector<HWND> protectedHwnds;
+                        if (req.count > 0) {
+                            const uint32_t cnt = std::min<uint32_t>(req.count, 16u);
+                            const uint8_t* raw = reinterpret_cast<const uint8_t*>(req.inputs);
+                            protectedHwnds.reserve(cnt);
+                            for (uint32_t i = 0; i < cnt; ++i) {
+                                uint64_t hv = 0;
+                                std::memcpy(&hv, raw + static_cast<size_t>(i) * sizeof(uint64_t), sizeof(uint64_t));
+                                if (hv != 0) protectedHwnds.push_back(reinterpret_cast<HWND>(static_cast<uintptr_t>(hv)));
+                            }
+                        }
+                        demote_occluding_topmost_above_target(hw, /*minimizeStubbornPostRaise=*/false, &protectedHwnds);
                         HWND fg = GetForegroundWindow();
                         const DWORD myTid = GetCurrentThreadId();
                         const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
@@ -1257,7 +1526,7 @@ private:
                         }
                         if (attHw) AttachThreadInput(myTid, hwTid, FALSE);
                         if (attFg) AttachThreadInput(myTid, fgTid, FALSE);
-                        demote_occluding_topmost_above_target(hw, /*minimizeStubbornPostRaise=*/true);
+                        demote_occluding_topmost_above_target(hw, /*minimizeStubbornPostRaise=*/true, &protectedHwnds);
                         curFg = GetForegroundWindow();
                         okAck = (curFg == hw) || (GetAncestor(curFg, GA_ROOT) == hw);
                     }
@@ -1265,12 +1534,35 @@ private:
                     HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwndVal));
                     if (IsWindow(hw)) {
                         const UINT safeMask = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | SWP_SHOWWINDOW;
-                        const UINT flags = (static_cast<UINT>(req.reserved) & safeMask) | SWP_NOZORDER | SWP_NOACTIVATE;
+                        UINT flags = (static_cast<UINT>(req.reserved) & safeMask) | SWP_NOACTIVATE;
+                        HWND insertAfter = nullptr;
+                        bool hasValidZ = false;
+                        if (req.count == 2) {
+                            const DWORD zCode = req.inputs[2].mi.dwFlags;
+                            if (zCode == 1) { insertAfter = HWND_TOP; hasValidZ = true; }
+                            else if (zCode == 2) { insertAfter = HWND_BOTTOM; hasValidZ = true; }
+                            else if (zCode == 3) { insertAfter = HWND_NOTOPMOST; hasValidZ = true; }
+                            else if (zCode == 4) { insertAfter = HWND_TOPMOST; hasValidZ = true; }
+                            else if (zCode == 5) {
+                                uint64_t iaVal = 0;
+                                std::memcpy(&iaVal, &req.inputs[2].mi.dx, sizeof(uint64_t));
+                                HWND cand = reinterpret_cast<HWND>(static_cast<uintptr_t>(iaVal));
+                                if (cand && IsWindow(cand)) {
+                                    insertAfter = cand;
+                                    hasValidZ = true;
+                                }
+                            }
+                        }
+                        if (!hasValidZ) {
+                            flags |= SWP_NOZORDER;
+                        } else {
+                            flags &= ~static_cast<UINT>(SWP_NOZORDER);
+                        }
                         const int x = static_cast<int>(req.inputs[0].mi.dx);
                         const int y = static_cast<int>(req.inputs[0].mi.dy);
                         const int cx = static_cast<int>(req.inputs[1].mi.dx);
                         const int cy = static_cast<int>(req.inputs[1].mi.dy);
-                        okAck = (SetWindowPos(hw, nullptr, x, y, cx, cy, flags) != FALSE);
+                        okAck = (SetWindowPos(hw, insertAfter, x, y, cx, cy, flags) != FALSE);
                     }
                 }
             }
@@ -1816,7 +2108,9 @@ inline void handle_sys_pipe_client(HANDLE hPipe, HANDLE hShmMap, DesktopInputDis
             }
         } else if (msg.cmd == 4) {
             rep.ack = launch_uiaccess_blackout_for_client(hClientProc, clientPid) ? 1 : 0;
-        } else if ((msg.cmd == 1 || msg.cmd == 2) && dispatcher) {
+        } else if (msg.cmd == 6) {
+            rep.ack = launch_uiaccess_input_hook_for_client(hClientProc, clientPid) ? 1 : 0;
+        } else if ((msg.cmd == 1 || msg.cmd == 2 || msg.cmd == 5) && dispatcher) {
             rep.ack = dispatcher->dispatch(msg) ? 1 : 0;
         }
         DWORD bw = 0;

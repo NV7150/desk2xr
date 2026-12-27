@@ -275,6 +275,14 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
 
     if (method == "GET" && path == "/api/sources") {
         auto mons = enumerate_monitors_cached(m_displayMgr.topology_epoch(), 300);
+        const std::string stagingId = m_displayMgr.staging_monitor_id();
+        if (!stagingId.empty()) {
+            mons.erase(
+                std::remove_if(mons.begin(), mons.end(),
+                               [&](const MonitorSource& m) { return m.is_virtual && m.id == stagingId; }),
+                mons.end()
+            );
+        }
         auto wins = enumerate_windows();
         observe_enumerated_windows_for_epoch(wins);
         const bool secureActive = SysBridgeClient::instance().is_raw_secure_desktop_active() ||
@@ -330,7 +338,7 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
         auto mons = enumerate_monitors();
         MonitorSource shellMon{};
         RECT trayRc{};
-        if (!find_shell_taskbar_monitor_and_tray(mons, shellMon, trayRc)) {
+        if (!find_shell_taskbar_monitor_and_tray(mons, shellMon, trayRc, m_displayMgr.staging_monitor_id())) {
             send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"shell_taskbar_not_found\"}");
             return true;
         }
@@ -476,7 +484,7 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
             auto mons = enumerate_monitors();
             MonitorSource shellMon{};
             RECT trayRc{};
-            if (find_shell_taskbar_monitor_and_tray(mons, shellMon, trayRc)) {
+            if (find_shell_taskbar_monitor_and_tray(mons, shellMon, trayRc, m_displayMgr.staging_monitor_id())) {
                 POINT pt{};
                 if (resolve_shell_taskbar_action_point(shellMon, trayRc, "app", appId, cx, cy, pt, hw) &&
                     shellMon.width > 0 && shellMon.height > 0) {

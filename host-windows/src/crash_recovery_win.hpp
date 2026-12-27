@@ -15,6 +15,7 @@
 #include "display_ctrl.hpp"
 #include "blackout_cursor_win.hpp"
 #include "window_anti_occlusion_win.hpp"
+#include "window_staging_win.hpp"
 #include "ost_shader_win.hpp"
 #include "audio.hpp"
 #include "sys_bridge_win.hpp"
@@ -263,6 +264,7 @@ inline bool recover_orphaned_host_os_state(
 
             if (!fromSystemAgent || imp.active) {
                 BlackoutCursorManager::recover_stale_blank_on_boot();
+                WindowStagingManager::recover_stale_on_boot();
                 WindowAntiOcclusionManager::recover_stale_on_boot();
                 ClearTypeGrayscaleGuard::recover_stale_on_boot();
                 ScopedAudioEndpointSwitch::recover_stale_on_boot();

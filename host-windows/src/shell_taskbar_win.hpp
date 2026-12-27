@@ -1138,32 +1138,46 @@ private:
 inline bool find_shell_taskbar_monitor_and_tray(
     const std::vector<MonitorSource>& mons,
     MonitorSource& outMon,
-    RECT& outTrayRect
+    RECT& outTrayRect,
+    const std::string& excludeMonitorId = {}
 ) {
     if (mons.empty()) return false;
+
+    std::vector<const MonitorSource*> candidates;
+    candidates.reserve(mons.size());
+    for (const auto& m : mons) {
+        if (excludeMonitorId.empty() || m.id != excludeMonitorId) {
+            candidates.push_back(&m);
+        }
+    }
+    if (candidates.empty()) {
+        for (const auto& m : mons) {
+            candidates.push_back(&m);
+        }
+    }
 
     HWND trayHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
     HMONITOR trayMon = trayHwnd ? MonitorFromWindow(trayHwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
 
     const MonitorSource* chosen = nullptr;
     if (trayMon) {
-        for (const auto& m : mons) {
-            if (m.hmon == trayMon) {
-                chosen = &m;
+        for (const MonitorSource* m : candidates) {
+            if (m->hmon == trayMon) {
+                chosen = m;
                 break;
             }
         }
     }
     if (!chosen) {
-        for (const auto& m : mons) {
-            if (m.is_primary) {
-                chosen = &m;
+        for (const MonitorSource* m : candidates) {
+            if (m->is_primary) {
+                chosen = m;
                 break;
             }
         }
     }
     if (!chosen) {
-        chosen = &mons[0];
+        chosen = candidates[0];
     }
 
     outMon = *chosen;

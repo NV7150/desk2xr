@@ -723,6 +723,8 @@ inline bool test_cross_monitor_mouse_projection() {
     return true;
 }
 
+inline std::atomic<bool> g_unprivileged_uhid_hook_active{ false };
+
 inline void inject_mouse_for_rect(
     uint16_t cmd,
     int16_t btnOrDelta,
@@ -782,6 +784,12 @@ inline void inject_mouse_for_rect(
 
     if (SysBridgeClient::instance().is_point_or_fg_elevated(px, py)) {
         if (SysBridgeClient::instance().send_inputs(&inp, 1)) return;
+        // Layer-3 failsafe: if SysBridge is unavailable while KVM runs with an unprivileged
+        // local hook, do not warp the OS cursor onto a UIPI-protected window on bare hover
+        // because WH_MOUSE_LL would immediately be bypassed and trap the user's mouse.
+        if (cmd == KDI_CMD_MOUSE_MOVE && g_unprivileged_uhid_hook_active.load(std::memory_order_relaxed)) {
+            return;
+        }
     }
     SendInput(1, &inp, sizeof(INPUT));
 }

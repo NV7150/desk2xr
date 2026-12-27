@@ -75,7 +75,11 @@ inline bool is_known_browser_process_lower(const std::string& procLow) {
 inline bool is_occlusion_throttled_window_class_or_proc(const wchar_t* cls, const std::string& procLow) {
     if (cls && (_wcsicmp(cls, L"Chrome_WidgetWin_1") == 0 ||
                 _wcsicmp(cls, L"Chrome_WidgetWin_0") == 0 ||
-                _wcsicmp(cls, L"MozillaWindowClass") == 0)) {
+                _wcsicmp(cls, L"MozillaWindowClass") == 0 ||
+                _wcsicmp(cls, L"TaskManagerWindow") == 0)) {
+        return true;
+    }
+    if (procLow == "taskmgr.exe") {
         return true;
     }
     return is_known_browser_process_lower(procLow);
@@ -107,6 +111,7 @@ inline bool is_excluded_system_or_overlay_class(const wchar_t* cls) {
            _wcsicmp(cls, L"TaskListThumbnailWnd") == 0 ||
            _wcsicmp(cls, L"Desk2XR_BlackoutOverlay") == 0 ||
            _wcsicmp(cls, L"Desk2XR_HandwritingCanvas") == 0 ||
+           _wcsicmp(cls, L"Desk2XR_StagingOpaqueBarrier") == 0 ||
            _wcsicmp(cls, L"Desk2XRImeCaptureWnd") == 0;
 }
 
@@ -391,7 +396,11 @@ public:
         RegCloseKey(hk);
     }
 
-    void reconcile(const std::vector<HWND>& activeStreamedWindows, bool includeAllTargetsForTest = false) {
+    void reconcile(
+        const std::vector<HWND>& activeStreamedWindows,
+        bool includeAllTargetsForTest = false,
+        const std::unordered_set<HWND>* dynamicTargetHwnds = nullptr
+    ) {
         if (activeStreamedWindows.empty()) {
             restore_all();
             return;
@@ -407,7 +416,10 @@ public:
             if (hw && IsWindow(hw) && IsWindowVisible(hw) && !IsIconic(hw)) {
                 DWORD cloaked = 0;
                 if (!(SUCCEEDED(DwmGetWindowAttribute(hw, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0)) {
-                    if (includeAllTargetsForTest || anti_occlusion_detail::does_streamed_window_need_anti_occlusion(hw)) {
+                    const bool isDynamicTarget = (dynamicTargetHwnds && dynamicTargetHwnds->count(hw) > 0);
+                    if (includeAllTargetsForTest ||
+                        isDynamicTarget ||
+                        anti_occlusion_detail::does_streamed_window_need_anti_occlusion(hw)) {
                         streamedSet.insert(hw);
                     }
                 }

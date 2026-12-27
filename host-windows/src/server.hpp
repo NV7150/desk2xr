@@ -28,6 +28,7 @@
 #include "notification_watch_win.hpp"
 #include "window_tools_win.hpp"
 #include "window_anti_occlusion_win.hpp"
+#include "window_staging_win.hpp"
 #include "shell_taskbar_win.hpp"
 #include "thumbnail.hpp"
 #include "discovery.hpp"
@@ -132,6 +133,7 @@ public:
         } else {
             m_hostShutdownAnnounced.store(true, std::memory_order_release);
             m_hostShutdownConfirmed.store(true, std::memory_order_release);
+            WindowStagingManager::instance().restore_all();
             WindowAntiOcclusionManager::instance().restore_all();
             DESK2XR_LOG_INFO("[power] WM_ENDSESSION(confirmed) -> ending active streams");
         }
@@ -300,6 +302,7 @@ public:
             m_thumbMgr.stop();
         }
         m_displayMgr.stop();
+        WindowStagingManager::instance().restore_all();
         WindowAntiOcclusionManager::instance().restore_all();
     }
 
@@ -311,6 +314,9 @@ public:
         });
         NotificationWatcher::instance().set_enabled(m_cfg.relay_notifications);
         NotificationWatcher::instance().start();
+        m_displayMgr.set_on_staging_releasing_callback([]() {
+            WindowStagingManager::instance().restore_all();
+        });
         m_displayMgr.start();
         m_xrViewCtrl.start_media_http_server(m_cfg.media_hub_port);
 
@@ -772,7 +778,7 @@ private:
             });
             auto mons = enumerate_monitors();
             MonitorSource shellMon{};
-            if (!find_shell_taskbar_monitor_and_tray(mons, shellMon, initialShellTrayRect)) {
+            if (!find_shell_taskbar_monitor_and_tray(mons, shellMon, initialShellTrayRect, m_displayMgr.staging_monitor_id())) {
                 send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"shell_taskbar_not_found\"}");
                 return;
             }
@@ -850,10 +856,13 @@ private:
                     GetWindowRect(targetHwnd, &targetRect);
                 }
             }
+            auto protectedStreamHwnds = collect_active_streamed_window_hwnds();
             force_app_window_foreground_and_z_top(
                 targetHwnd,
                 nullptr,
-                [](HWND hw) { return SysBridgeClient::instance().focus_window(hw); }
+                [&protectedStreamHwnds](HWND hw) {
+                    return SysBridgeClient::instance().focus_window(hw, protectedStreamHwnds);
+                }
             );
             if (clamp_app_window_inside_work_area(
                     targetHwnd,
@@ -1219,6 +1228,11 @@ private:
         std::atomic<bool> streamCursorLocked{ false };
         std::atomic<int64_t> lastStreamInputMs{ now_steady_ms() };
         std::atomic<int64_t> unfocusedSinceMs{ 0 };
+        std::atomic<bool> streamDynamicContent{ false };
+        GpuWindowMotionProbe motionProbe;
+        WindowMotionClassifier motionClassifier;
+        uint64_t lastMotionProbeSeq = 0;
+        int64_t lastMotionProbeMs = 0;
         HeldKeysTracker heldKeys;
         const uint64_t streamSessionId = m_nextStreamSessionId.fetch_add(1);
         udpTarget->streamSessionId = streamSessionId;
@@ -1322,7 +1336,11 @@ private:
                         anyFocusedFlag.store(any, std::memory_order_relaxed);
                         anyFocusedCursorLockedFlag.store(anyLocked, std::memory_order_relaxed);
                     }
-                    WindowAntiOcclusionManager::instance().reconcile(remainingWindowHwnds);
+                    if (onSyncOverlaysFn) {
+                        onSyncOverlaysFn();
+                    } else {
+                        WindowAntiOcclusionManager::instance().reconcile(remainingWindowHwnds);
+                    }
                     PcKeyboardBridgeSession::notify_stream_focus_changed();
                 }
                 shutdown(sock, SD_BOTH);
@@ -1337,7 +1355,9 @@ private:
                 keys.release_all();
                 touch.cancel_session(touchSessionId);
             }
+            std::function<void()> onSyncOverlaysFn;
         } sessionGuard{ m_sessionsMutex, m_activeStreams, m_anyVideoStreamFocused, m_anyFocusedVideoStreamCursorLocked, m_activePointerStreamId, sessionAlive, s, heldKeys, m_touchInjector, streamSessionId, m_deckCtrl, m_gamepadCtrl, udpTarget };
+        sessionGuard.onSyncOverlaysFn = [this]() { sync_app_window_anti_occlusion(true); };
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (auto& existing : m_activeStreams) {
@@ -1346,7 +1366,7 @@ private:
                     shutdown(existing.sock, SD_BOTH);
                 }
             }
-            m_activeStreams.push_back({ streamKey, &sessionAlive, s, true, &clientWindowFocused, &streamCursorLocked, udpTarget, isWindow ? targetHwnd : nullptr });
+            m_activeStreams.push_back({ streamKey, &sessionAlive, s, true, &clientWindowFocused, &streamCursorLocked, udpTarget, isWindow ? targetHwnd : nullptr, &streamDynamicContent });
             refresh_any_video_stream_focused_locked();
             sessionGuard.registered = true;
         }
@@ -1361,6 +1381,7 @@ private:
         };
         auto clampTargetWindowInWorkArea = [&](bool ignoreButtons) -> bool {
             if (!isWindow || !targetHwnd || !IsWindow(targetHwnd)) return false;
+            if (WindowStagingManager::instance().is_hwnd_staged(targetHwnd)) return false;
             if (clamp_app_window_inside_work_area(targetHwnd, ignoreButtons, nullptr, nullptr, sysSwpFn)) {
                 resolveRealtimeTargetRect(false);
                 return true;
@@ -1374,12 +1395,29 @@ private:
         };
         auto ensureTargetWindowForeground = [&](const POINT* optHitPt = nullptr) {
             if (!isWindow || !targetHwnd || !IsWindow(targetHwnd)) return;
+            RECT rectBefore{};
+            const bool hadRectBefore = (GetWindowRect(targetHwnd, &rectBefore) != FALSE);
+            sync_app_window_anti_occlusion(true, targetHwnd);
+            POINT adjustedPt{};
+            const POINT* effectiveHitPt = optHitPt;
+            if (optHitPt && hadRectBefore) {
+                RECT rectAfter{};
+                if (GetWindowRect(targetHwnd, &rectAfter) &&
+                    (rectAfter.left != rectBefore.left || rectAfter.top != rectBefore.top)) {
+                    adjustedPt.x = optHitPt->x + (rectAfter.left - rectBefore.left);
+                    adjustedPt.y = optHitPt->y + (rectAfter.top - rectBefore.top);
+                    effectiveHitPt = &adjustedPt;
+                }
+            }
+            auto protectedHwnds = collect_active_streamed_window_hwnds();
             force_app_window_foreground_and_z_top(
                 targetHwnd,
-                optHitPt,
-                [](HWND hw) { return SysBridgeClient::instance().focus_window(hw); }
+                effectiveHitPt,
+                [&protectedHwnds](HWND hw) {
+                    return SysBridgeClient::instance().focus_window(hw, protectedHwnds);
+                }
             );
-            sync_app_window_anti_occlusion(true);
+            sync_app_window_anti_occlusion(true, targetHwnd);
         };
 
         auto processStreamV2Message = [&](uint8_t chan, uint16_t msgType, const std::vector<uint8_t>& plain) {
@@ -1445,12 +1483,7 @@ private:
             } else if (pkt.cmd == KDI_CMD_WINDOW_FOCUS) {
                 bool focusedNow = (pkt.button_or_delta != 0);
                 bool lockCleared = false;
-                if (focusedNow) {
-                    unfocusedSinceMs.store(0, std::memory_order_relaxed);
-                    note_pointer_stream_activity(streamSessionId, now_steady_ms());
-                    ensureTargetWindowForeground();
-                    clampTargetWindowInWorkArea(false);
-                } else {
+                if (!focusedNow) {
                     unfocusedSinceMs.store(now_steady_ms(), std::memory_order_relaxed);
                     m_touchInjector.cancel_session(streamSessionId);
                     udpTarget->relMouse.release_all();
@@ -1477,6 +1510,12 @@ private:
                         }
                     }
                     refresh_any_video_stream_focused_locked();
+                }
+                if (focusedNow) {
+                    unfocusedSinceMs.store(0, std::memory_order_relaxed);
+                    note_pointer_stream_activity(streamSessionId, now_steady_ms());
+                    ensureTargetWindowForeground();
+                    clampTargetWindowInWorkArea(false);
                 }
                 if (prevFocused != focusedNow || lockCleared) {
                     PcKeyboardBridgeSession::notify_stream_focus_changed();
@@ -1537,21 +1576,28 @@ private:
                         );
                         liveRect = secureCapRect;
                     } else if (isWindow) {
+                        bool invokedEnsureFg = false;
                         int hitPx = 0, hitPy = 0;
                         if (compute_mouse_desktop_pixel(inNx, inNy, liveRect, false, hitPx, hitPy)) {
                             POINT hitPt{ hitPx, hitPy };
                             if (pkt.cmd == KDI_CMD_MOUSE_DOWN || pkt.cmd == KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL) {
                                 ensureTargetWindowForeground(&hitPt);
+                                invokedEnsureFg = true;
                             } else if (pkt.cmd == KDI_CMD_MOUSE_MOVE && clientWindowFocused.load(std::memory_order_relaxed)) {
                                 const int64_t nowMs = now_steady_ms();
                                 const int64_t prevMs = lastHoverZCheckMs.load(std::memory_order_relaxed);
                                 if ((nowMs - prevMs) >= 120 &&
                                     lastHoverZCheckMs.compare_exchange_weak(const_cast<int64_t&>(prevMs), nowMs, std::memory_order_relaxed)) {
                                     ensureTargetWindowForeground(&hitPt);
+                                    invokedEnsureFg = true;
                                 }
                             }
                         } else if (pkt.cmd == KDI_CMD_MOUSE_DOWN || pkt.cmd == KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL) {
                             ensureTargetWindowForeground(nullptr);
+                            invokedEnsureFg = true;
+                        }
+                        if (invokedEnsureFg) {
+                            liveRect = resolveRealtimeTargetRect(false);
                         }
                     } else if (isShellTaskbar) {
                         RECT trayCopy{};
@@ -1639,6 +1685,7 @@ private:
                         } else {
                             ensureTargetWindowForeground(nullptr);
                         }
+                        liveRect = resolveRealtimeTargetRect(false);
                     } else if (isShellTaskbar) {
                         RECT trayCopy{};
                         std::vector<RECT> flyoutsCopy;
@@ -2448,7 +2495,7 @@ private:
                         if (isShellTaskbar) {
                             MonitorSource shellMon{};
                             RECT nextTray{};
-                            if (find_shell_taskbar_monitor_and_tray(mons, shellMon, nextTray)) {
+                            if (find_shell_taskbar_monitor_and_tray(mons, shellMon, nextTray, m_displayMgr.staging_monitor_id())) {
                                 newHmon = shellMon.hmon;
                                 foundRect = shellMon.rect;
                                 newDev = shellMon.device_name;
@@ -3113,6 +3160,27 @@ private:
                 } else if (vr == SecureDesktopTransition::VerifyResult::Exhausted) {
                     DESK2XR_LOG_WARN("[stream] %s:%s post-unlock frame remained dark after retries; proceeding normally",
                                      type.c_str(), id.c_str());
+                }
+            }
+            if (isWindow && activeFrameTex) {
+                const int64_t motionNowMs = now_steady_ms();
+                if ((motionNowMs - lastMotionProbeMs) >= 500) {
+                    lastMotionProbeMs = motionNowMs;
+                    const bool prevDyn = streamDynamicContent.load(std::memory_order_relaxed);
+                    bool nowDyn = prevDyn;
+                    if (seq != lastMotionProbeSeq) {
+                        lastMotionProbeSeq = seq;
+                        const float ratio = motionProbe.sample_changed_ratio(
+                            gpu.d3d.device.get(), gpu.d3d.context.get(), activeFrameTex);
+                        nowDyn = motionClassifier.observe(motionNowMs, ratio);
+                    } else {
+                        nowDyn = motionClassifier.tick_idle(motionNowMs);
+                    }
+                    if (nowDyn != prevDyn) {
+                        streamDynamicContent.store(nowDyn, std::memory_order_relaxed);
+                        DESK2XR_LOG_INFO("[staging] window:%s dynamic_content=%d", id.c_str(), nowDyn ? 1 : 0);
+                        sync_app_window_anti_occlusion(false);
+                    }
                 }
             }
             const std::string streamThumbKey = isWindow
@@ -3781,9 +3849,20 @@ private:
         std::atomic<bool>* isCursorLocked = nullptr;
         std::shared_ptr<UdpStreamTarget> udpTarget;
         HWND windowHwnd = nullptr;
+        std::atomic<bool>* isDynamicContent = nullptr;
     };
+    std::vector<HWND> collect_active_streamed_window_hwnds() {
+        std::vector<HWND> hwnds;
+        std::lock_guard<std::mutex> lock(m_sessionsMutex);
+        for (const auto& a : m_activeStreams) {
+            if (a.isVideo && a.alive && a.alive->load() && a.windowHwnd) {
+                hwnds.push_back(a.windowHwnd);
+            }
+        }
+        return hwnds;
+    }
     std::atomic<int64_t> m_lastAntiOcclusionSyncMs{ 0 };
-    void sync_app_window_anti_occlusion(bool forceImmediate = false) {
+    void sync_app_window_anti_occlusion(bool forceImmediate = false, HWND focusHintHwnd = nullptr) {
         const int64_t nowMs = anti_occlusion_detail::steady_now_ms();
         if (!forceImmediate) {
             const int64_t prevMs = m_lastAntiOcclusionSyncMs.load(std::memory_order_relaxed);
@@ -3791,15 +3870,31 @@ private:
         }
         m_lastAntiOcclusionSyncMs.store(nowMs, std::memory_order_relaxed);
         std::vector<HWND> windowHwnds;
+        std::vector<StagingWindowInput> stagingInputs;
+        std::unordered_set<HWND> dynamicHwnds;
         {
             std::lock_guard<std::mutex> lock(m_sessionsMutex);
             for (const auto& a : m_activeStreams) {
                 if (a.isVideo && a.alive && a.alive->load() && a.windowHwnd) {
                     windowHwnds.push_back(a.windowHwnd);
+                    const bool isFoc = focusHintHwnd
+                        ? (a.windowHwnd == focusHintHwnd)
+                        : (a.isFocused && a.isFocused->load(std::memory_order_relaxed));
+                    const bool isDyn = a.isDynamicContent && a.isDynamicContent->load(std::memory_order_relaxed);
+                    if (isDyn) dynamicHwnds.insert(a.windowHwnd);
+                    StagingWindowInput si;
+                    si.hwnd = a.windowHwnd;
+                    si.isFocused = isFoc;
+                    si.isDynamic = isDyn;
+                    stagingInputs.push_back(si);
                 }
             }
         }
-        WindowAntiOcclusionManager::instance().reconcile(windowHwnds);
+        RECT stagingMonRc{};
+        RECT stagingWorkRc{};
+        const bool hasStagingMon = m_displayMgr.query_staging_monitor_rect(stagingMonRc, stagingWorkRc);
+        WindowStagingManager::instance().reconcile(stagingInputs, hasStagingMon, stagingWorkRc);
+        WindowAntiOcclusionManager::instance().reconcile(windowHwnds, false, &dynamicHwnds);
     }
     std::mutex m_sessionsMutex;
     std::mutex m_audioExecMutex;

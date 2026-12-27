@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "input.hpp"
+#include "uiaccess_input_hook_win.hpp"
 #include "i18n_win.hpp"
 #include "logger_win.hpp"
 #include "uhid_adb_win.hpp"
@@ -574,8 +575,14 @@ public:
     }
 
     static void notify_stream_focus_changed() {
-        std::lock_guard<std::mutex> lk(active_mutex());
-        HWND hw = active_hwnd();
+        HWND hw = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(active_mutex());
+            hw = active_hwnd();
+            if (active_session_ctx()) {
+                active_session_ctx()->sync_helper_state();
+            }
+        }
         if (hw && IsWindow(hw)) {
             PostMessageW(hw, WM_BRIDGE_EDITOR_CHANGED, 0, 0);
         }
@@ -706,6 +713,11 @@ private:
     static HWND& active_hwnd() {
         static HWND hw = nullptr;
         return hw;
+    }
+    struct SessionCtx;
+    static SessionCtx*& active_session_ctx() {
+        static SessionCtx* c = nullptr;
+        return c;
     }
     static std::atomic<bool>& active_uhid_flag() {
         static std::atomic<bool> f{ false };
@@ -860,6 +872,7 @@ private:
             if (active_alive_ptr() == ptr) {
                 active_alive_ptr() = nullptr;
                 active_hwnd() = nullptr;
+                active_session_ctx() = nullptr;
                 active_uhid_flag().store(false);
                 cleared = true;
             }
@@ -977,8 +990,233 @@ private:
         UhidAdbBridge uhid;
         bool uhidActive = false;
         bool isJis106Keyboard = is_jis_106_keyboard_driver();
+        UiAccessInputHookClient helperHookClient;
+        bool usingHelperHook = false;
         std::array<int64_t, 256> lastRawTapMsByScan{};
         std::thread readerThread;
+
+        uint32_t compute_shared_hook_flags() const {
+            uint32_t f = 0;
+            if (alive.load(std::memory_order_relaxed)) f |= UIAIH_FLAG_SESSION_ACTIVE;
+            if (uhid.is_connected()) f |= UIAIH_FLAG_UHID_CONNECTED;
+            if (isStreamFocusedFn && isStreamFocusedFn()) f |= UIAIH_FLAG_STREAM_FOCUSED;
+            if (isLocalStreamCursorLockedFn && isLocalStreamCursorLockedFn()) f |= UIAIH_FLAG_LOCAL_CURSOR_LOCKED;
+            if (xrRemoteStreamFocused.load(std::memory_order_relaxed)) f |= UIAIH_FLAG_XR_REMOTE_STREAM_FOCUS;
+            if (xrEditorActive.load(std::memory_order_relaxed)) f |= UIAIH_FLAG_XR_EDITOR_ACTIVE;
+            if (is_global_win_h_intercept_enabled()) f |= UIAIH_FLAG_GLOBAL_WIN_H_ENABLED;
+            if (isJis106Keyboard) f |= UIAIH_FLAG_IS_JIS106_KB;
+            return f;
+        }
+
+        void sync_helper_state() {
+            if (!helperHookClient.is_active()) return;
+            HWND stopBtn = host_gui_stop_btn().load(std::memory_order_relaxed);
+            HWND guiWnd = host_gui_hwnd().load(std::memory_order_relaxed);
+            RECT sr{};
+            bool stopVis = false;
+            if (stopBtn && IsWindow(stopBtn) && IsWindowVisible(stopBtn) && (!guiWnd || !IsIconic(guiWnd))) {
+                if (GetWindowRect(stopBtn, &sr)) {
+                    stopVis = true;
+                }
+            }
+            helperHookClient.update_state(compute_shared_hook_flags(), hwnd, stopVis ? &sr : nullptr, stopVis);
+        }
+
+        void process_raw_mouse_event(USHORT usFlags, USHORT bf, USHORT usButtonData, LONG lLastX, LONG lLastY) {
+            if (!uhid.is_connected()) return;
+            uint8_t prevMask = mouseButtonsMask;
+            uint8_t mask = prevMask;
+            if (bf & RI_MOUSE_LEFT_BUTTON_DOWN)   mask |= 0x01;
+            if (bf & RI_MOUSE_LEFT_BUTTON_UP)     mask &= static_cast<uint8_t>(~0x01);
+            if (bf & RI_MOUSE_RIGHT_BUTTON_DOWN)  mask |= 0x02;
+            if (bf & RI_MOUSE_RIGHT_BUTTON_UP)    mask &= static_cast<uint8_t>(~0x02);
+            if (bf & RI_MOUSE_MIDDLE_BUTTON_DOWN) mask |= 0x04;
+            if (bf & RI_MOUSE_MIDDLE_BUTTON_UP)   mask &= static_cast<uint8_t>(~0x04);
+            if (bf & RI_MOUSE_BUTTON_4_DOWN)      mask |= 0x08;
+            if (bf & RI_MOUSE_BUTTON_4_UP)        mask &= static_cast<uint8_t>(~0x08);
+            if (bf & RI_MOUSE_BUTTON_5_DOWN)      mask |= 0x10;
+            if (bf & RI_MOUSE_BUTTON_5_UP)        mask &= static_cast<uint8_t>(~0x10);
+            mouseButtonsMask = mask;
+
+            bool localLocked = (isLocalStreamCursorLockedFn && isLocalStreamCursorLockedFn());
+            if (localLocked) {
+                uint8_t keptUhid = static_cast<uint8_t>(uhidSentMouseBtnMask & mask);
+                if (keptUhid != uhidSentMouseBtnMask) {
+                    uhidSentMouseBtnMask = keptUhid;
+                    uhid.set_mouse_buttons(keptUhid);
+                }
+                if (remoteRelSentMouseBtnMask != 0) {
+                    release_remote_rel_mouse_buttons();
+                }
+                dragDeltaDx = 0;
+                dragDeltaDy = 0;
+                mouseRemX = 0.0;
+                mouseRemY = 0.0;
+                return;
+            }
+
+            bool remoteLocked = xrRemoteStreamFocused.load(std::memory_order_relaxed) &&
+                                xrRemoteCursorLocked.load(std::memory_order_relaxed);
+            if (remoteLocked) {
+                uint8_t keptUhid = static_cast<uint8_t>(uhidSentMouseBtnMask & mask);
+                if (keptUhid != uhidSentMouseBtnMask) {
+                    uhidSentMouseBtnMask = keptUhid;
+                    uhid.set_mouse_buttons(keptUhid);
+                }
+                dragDeltaDx = 0;
+                dragDeltaDy = 0;
+                int rdx = 0, rdy = 0;
+                if ((usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (lLastX != 0 || lLastY != 0)) {
+                    scale_raw_fps_mouse_delta(
+                        static_cast<int>(lLastX),
+                        static_cast<int>(lLastY),
+                        mouseSpeedPct.load(std::memory_order_relaxed),
+                        remoteRelRemX,
+                        remoteRelRemY,
+                        rdx,
+                        rdy
+                    );
+                }
+                int rwSteps = 0, rhwSteps = 0;
+                if (bf & RI_MOUSE_WHEEL) {
+                    rwSteps = accumulate_raw_fps_wheel_steps(
+                        static_cast<SHORT>(usButtonData),
+                        wheelSpeedPct.load(std::memory_order_relaxed),
+                        remoteRelWheelAccumF
+                    );
+                }
+                if (bf & RI_MOUSE_HWHEEL) {
+                    rhwSteps = accumulate_raw_fps_wheel_steps(
+                        static_cast<SHORT>(usButtonData),
+                        wheelSpeedPct.load(std::memory_order_relaxed),
+                        remoteRelHwheelAccumF
+                    );
+                }
+                uint8_t relMask = static_cast<uint8_t>(mask & ~uhidSentMouseBtnMask);
+                if (rdx != 0 || rdy != 0 || rwSteps != 0 || rhwSteps != 0 ||
+                    relMask != remoteRelSentMouseBtnMask) {
+                    remoteRelSentMouseBtnMask = relMask;
+                    send_packet(
+                        KDK_CMD_REMOTE_MOUSE_REL,
+                        static_cast<uint16_t>(KDI_REL_MOUSE_HAS_BTN_MASK | (relMask & KDI_REL_MOUSE_BTN_MASK)),
+                        encode_kdk_remote_mouse_rel_payload(rdx, rdy, rwSteps, rhwSteps)
+                    );
+                }
+                return;
+            }
+
+            if (remoteRelSentMouseBtnMask != 0) {
+                release_remote_rel_mouse_buttons();
+            }
+            uint8_t prevUhidMask = uhidSentMouseBtnMask;
+            if (mask != prevUhidMask) {
+                uhidSentMouseBtnMask = mask;
+                uhid.set_mouse_buttons(mask);
+            }
+            int64_t curMs = now_ms();
+            int dx = 0, dy = 0;
+            if ((usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (lLastX != 0 || lLastY != 0)) {
+                double dtMs = (lastMouseMoveMs > 0)
+                    ? static_cast<double>(curMs - lastMouseMoveMs)
+                    : 8.0;
+                lastMouseMoveMs = curMs;
+                scale_uhid_mouse_delta(
+                    static_cast<int>(lLastX),
+                    static_cast<int>(lLastY),
+                    dtMs,
+                    mouseSpeedPct.load(std::memory_order_relaxed),
+                    mouseRemX,
+                    mouseRemY,
+                    dx,
+                    dy
+                );
+            }
+            int wSteps = 0, hwSteps = 0;
+            if (bf & RI_MOUSE_WHEEL) {
+                wSteps = accumulate_uhid_wheel_steps(
+                    static_cast<SHORT>(usButtonData),
+                    curMs,
+                    wheelSpeedPct.load(std::memory_order_relaxed),
+                    wheelAccumF,
+                    lastWheelMs
+                );
+            }
+            if (bf & RI_MOUSE_HWHEEL) {
+                hwSteps = accumulate_uhid_wheel_steps(
+                    static_cast<SHORT>(usButtonData),
+                    curMs,
+                    wheelSpeedPct.load(std::memory_order_relaxed),
+                    hwheelAccumF,
+                    lastHwheelMs
+                );
+            }
+            if (dx != 0 || dy != 0 || wSteps != 0 || hwSteps != 0) {
+                uhid.push_mouse_delta(dx, dy, wSteps, hwSteps);
+            }
+            if ((mask & 0x07u) != 0) {
+                if (dx != 0 || dy != 0) {
+                    dragDeltaDx += dx;
+                    dragDeltaDy += dy;
+                    if (now_ms() - lastDragDeltaMs >= 8) {
+                        flush_drag_delta(mask);
+                    }
+                }
+            } else if ((prevUhidMask & 0x07u) != 0) {
+                flush_drag_delta(prevUhidMask);
+                dragDeltaDx = 0;
+                dragDeltaDy = 0;
+            }
+        }
+
+        void handle_helper_event(const UiAccessInputEvent& ev) {
+            switch (ev.kind) {
+                case UIAIH_EV_RAW_MOUSE:
+                    process_raw_mouse_event(ev.usFlags, ev.usButtonFlags, ev.usButtonData, ev.dx, ev.dy);
+                    break;
+                case UIAIH_EV_KB_UHID_KEY:
+                    uhid.set_keyboard_key(ev.vkCode, (ev.flags & UIAIH_KEY_DOWN) != 0, ev.scanCode);
+                    break;
+                case UIAIH_EV_KB_RAW_KEY: {
+                    WPARAM packed = static_cast<WPARAM>(
+                        (ev.vkCode & 0xFFu) | ((ev.scanCode & 0xFFu) << 8) |
+                        ((ev.flags & UIAIH_KEY_DOWN) ? RAW_KEY_DOWN_FLAG : 0u) |
+                        ((ev.flags & UIAIH_KEY_EXT) ? RAW_KEY_EXT_FLAG : 0u) |
+                        ((ev.flags & UIAIH_KEY_TAP) ? RAW_KEY_TAP_FLAG : 0u)
+                    );
+                    if (hwnd) PostMessageW(hwnd, WM_SEND_RAW_KEY, packed, 0);
+                    break;
+                }
+                case UIAIH_EV_KB_CMD:
+                    switch (ev.subCmd) {
+                        case UIAIH_CMD_HOST_STOP:
+                            if (hwnd) PostMessageW(hwnd, WM_HOST_STOP, 0, 0);
+                            break;
+                        case UIAIH_CMD_SUMMON_LAUNCHER:
+                            if (hwnd) PostMessageW(hwnd, WM_SUMMON_LAUNCHER, 0, 0);
+                            break;
+                        case UIAIH_CMD_OPEN_AURA_VOICE:
+                            if (hwnd) PostMessageW(hwnd, WM_OPEN_AURA_VOICE, 0, 0);
+                            break;
+                        case UIAIH_CMD_LOCK_PC:
+                            lock_local_workstation("kb_bridge_local_ctrl_alt_shift_l");
+                            break;
+                        case UIAIH_CMD_LOCAL_WIN_KEY:
+                            dispatch_local_win_key_triggered();
+                            break;
+                        case UIAIH_CMD_RECLAIM_FOCUS:
+                            if (hwnd) PostMessageW(hwnd, WM_RECLAIM_FOCUS, static_cast<WPARAM>(ev.vkCode), 0);
+                            break;
+                        case UIAIH_CMD_EDITOR_CHANGED:
+                            if (hwnd) PostMessageW(hwnd, WM_EDITOR_CHANGED, 0, 0);
+                            break;
+                        default:
+                            break;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
 
         static constexpr UINT WM_HOST_STOP       = WM_BRIDGE_HOST_STOP;
         static constexpr UINT WM_RECLAIM_FOCUS   = WM_APP + 2;
@@ -1421,149 +1659,7 @@ private:
                         return 0;
                     }
                     const RAWMOUSE& rm = raw->data.mouse;
-                    USHORT bf = rm.usButtonFlags;
-                    uint8_t prevMask = self->mouseButtonsMask;
-                    uint8_t mask = prevMask;
-                    if (bf & RI_MOUSE_LEFT_BUTTON_DOWN)   mask |= 0x01;
-                    if (bf & RI_MOUSE_LEFT_BUTTON_UP)     mask &= static_cast<uint8_t>(~0x01);
-                    if (bf & RI_MOUSE_RIGHT_BUTTON_DOWN)  mask |= 0x02;
-                    if (bf & RI_MOUSE_RIGHT_BUTTON_UP)    mask &= static_cast<uint8_t>(~0x02);
-                    if (bf & RI_MOUSE_MIDDLE_BUTTON_DOWN) mask |= 0x04;
-                    if (bf & RI_MOUSE_MIDDLE_BUTTON_UP)   mask &= static_cast<uint8_t>(~0x04);
-                    if (bf & RI_MOUSE_BUTTON_4_DOWN)      mask |= 0x08;
-                    if (bf & RI_MOUSE_BUTTON_4_UP)        mask &= static_cast<uint8_t>(~0x08);
-                    if (bf & RI_MOUSE_BUTTON_5_DOWN)      mask |= 0x10;
-                    if (bf & RI_MOUSE_BUTTON_5_UP)        mask &= static_cast<uint8_t>(~0x10);
-                    self->mouseButtonsMask = mask;
-
-                    bool localLocked = (self->isLocalStreamCursorLockedFn && self->isLocalStreamCursorLockedFn());
-                    if (localLocked) {
-                        uint8_t keptUhid = static_cast<uint8_t>(self->uhidSentMouseBtnMask & mask);
-                        if (keptUhid != self->uhidSentMouseBtnMask) {
-                            self->uhidSentMouseBtnMask = keptUhid;
-                            self->uhid.set_mouse_buttons(keptUhid);
-                        }
-                        if (self->remoteRelSentMouseBtnMask != 0) {
-                            self->release_remote_rel_mouse_buttons();
-                        }
-                        self->dragDeltaDx = 0;
-                        self->dragDeltaDy = 0;
-                        self->mouseRemX = 0.0;
-                        self->mouseRemY = 0.0;
-                        return 0;
-                    }
-
-                    bool remoteLocked = self->xrRemoteStreamFocused.load(std::memory_order_relaxed) &&
-                                        self->xrRemoteCursorLocked.load(std::memory_order_relaxed);
-                    if (remoteLocked) {
-                        uint8_t keptUhid = static_cast<uint8_t>(self->uhidSentMouseBtnMask & mask);
-                        if (keptUhid != self->uhidSentMouseBtnMask) {
-                            self->uhidSentMouseBtnMask = keptUhid;
-                            self->uhid.set_mouse_buttons(keptUhid);
-                        }
-                        self->dragDeltaDx = 0;
-                        self->dragDeltaDy = 0;
-                        int rdx = 0, rdy = 0;
-                        if ((rm.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (rm.lLastX != 0 || rm.lLastY != 0)) {
-                            scale_raw_fps_mouse_delta(
-                                static_cast<int>(rm.lLastX),
-                                static_cast<int>(rm.lLastY),
-                                self->mouseSpeedPct.load(std::memory_order_relaxed),
-                                self->remoteRelRemX,
-                                self->remoteRelRemY,
-                                rdx,
-                                rdy
-                            );
-                        }
-                        int rwSteps = 0, rhwSteps = 0;
-                        if (bf & RI_MOUSE_WHEEL) {
-                            rwSteps = accumulate_raw_fps_wheel_steps(
-                                static_cast<SHORT>(rm.usButtonData),
-                                self->wheelSpeedPct.load(std::memory_order_relaxed),
-                                self->remoteRelWheelAccumF
-                            );
-                        }
-                        if (bf & RI_MOUSE_HWHEEL) {
-                            rhwSteps = accumulate_raw_fps_wheel_steps(
-                                static_cast<SHORT>(rm.usButtonData),
-                                self->wheelSpeedPct.load(std::memory_order_relaxed),
-                                self->remoteRelHwheelAccumF
-                            );
-                        }
-                        uint8_t relMask = static_cast<uint8_t>(mask & ~self->uhidSentMouseBtnMask);
-                        if (rdx != 0 || rdy != 0 || rwSteps != 0 || rhwSteps != 0 ||
-                            relMask != self->remoteRelSentMouseBtnMask) {
-                            self->remoteRelSentMouseBtnMask = relMask;
-                            self->send_packet(
-                                KDK_CMD_REMOTE_MOUSE_REL,
-                                static_cast<uint16_t>(KDI_REL_MOUSE_HAS_BTN_MASK | (relMask & KDI_REL_MOUSE_BTN_MASK)),
-                                encode_kdk_remote_mouse_rel_payload(rdx, rdy, rwSteps, rhwSteps)
-                            );
-                        }
-                        return 0;
-                    }
-
-                    if (self->remoteRelSentMouseBtnMask != 0) {
-                        self->release_remote_rel_mouse_buttons();
-                    }
-                    uint8_t prevUhidMask = self->uhidSentMouseBtnMask;
-                    if (mask != prevUhidMask) {
-                        self->uhidSentMouseBtnMask = mask;
-                        self->uhid.set_mouse_buttons(mask);
-                    }
-                    int64_t curMs = now_ms();
-                    int dx = 0, dy = 0;
-                    if ((rm.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (rm.lLastX != 0 || rm.lLastY != 0)) {
-                        double dtMs = (self->lastMouseMoveMs > 0)
-                            ? static_cast<double>(curMs - self->lastMouseMoveMs)
-                            : 8.0;
-                        self->lastMouseMoveMs = curMs;
-                        scale_uhid_mouse_delta(
-                            static_cast<int>(rm.lLastX),
-                            static_cast<int>(rm.lLastY),
-                            dtMs,
-                            self->mouseSpeedPct.load(std::memory_order_relaxed),
-                            self->mouseRemX,
-                            self->mouseRemY,
-                            dx,
-                            dy
-                        );
-                    }
-                    int wSteps = 0, hwSteps = 0;
-                    if (bf & RI_MOUSE_WHEEL) {
-                        wSteps = accumulate_uhid_wheel_steps(
-                            static_cast<SHORT>(rm.usButtonData),
-                            curMs,
-                            self->wheelSpeedPct.load(std::memory_order_relaxed),
-                            self->wheelAccumF,
-                            self->lastWheelMs
-                        );
-                    }
-                    if (bf & RI_MOUSE_HWHEEL) {
-                        hwSteps = accumulate_uhid_wheel_steps(
-                            static_cast<SHORT>(rm.usButtonData),
-                            curMs,
-                            self->wheelSpeedPct.load(std::memory_order_relaxed),
-                            self->hwheelAccumF,
-                            self->lastHwheelMs
-                        );
-                    }
-                    if (dx != 0 || dy != 0 || wSteps != 0 || hwSteps != 0) {
-                        self->uhid.push_mouse_delta(dx, dy, wSteps, hwSteps);
-                    }
-                    if ((mask & 0x07u) != 0) {
-                        if (dx != 0 || dy != 0) {
-                            self->dragDeltaDx += dx;
-                            self->dragDeltaDy += dy;
-                            if (now_ms() - self->lastDragDeltaMs >= 8) {
-                                self->flush_drag_delta(mask);
-                            }
-                        }
-                    } else if ((prevUhidMask & 0x07u) != 0) {
-                        self->flush_drag_delta(prevUhidMask);
-                        self->dragDeltaDx = 0;
-                        self->dragDeltaDy = 0;
-                    }
+                    self->process_raw_mouse_event(rm.usFlags, rm.usButtonFlags, rm.usButtonData, rm.lLastX, rm.lLastY);
                     return 0;
                 }
 
@@ -1649,6 +1745,7 @@ private:
                     } else if (GetForegroundWindow() == hw && self->prevNonSelfFg && IsWindow(self->prevNonSelfFg)) {
                         SetForegroundWindow(self->prevNonSelfFg);
                     }
+                    self->sync_helper_state();
                     return 0;
                 }
 
@@ -1769,8 +1866,10 @@ private:
                         // win32k's async button state bit at 0 during normal drags!
                         bool nowSec = SysBridgeClient::instance().is_raw_secure_desktop_active() ||
                                       is_current_input_desktop_non_default();
+                        self->sync_helper_state();
                         if (nowSec != self->wasSecureDesktop) {
                             self->wasSecureDesktop = nowSec;
+                            self->helperHookClient.bump_reset_epoch();
                             self->hookModMask.store(0, std::memory_order_relaxed);
                             self->localPassedModMask.store(0, std::memory_order_relaxed);
                             self->llSwallowedMouseBtnMask.store(0, std::memory_order_relaxed);
@@ -1906,6 +2005,7 @@ private:
                     std::lock_guard<std::mutex> lk(active_mutex());
                     if (active_alive_ptr() == &alive) {
                         active_hwnd() = hwnd;
+                        active_session_ctx() = this;
                     }
                 }
                 notify_host_gui();
@@ -1914,28 +2014,104 @@ private:
                     claim_foreground_focus();
                 }
                 hook_ctx() = this;
-                hook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKbProc, hInst, 0);
-                if (uhidActive) {
-                    RAWINPUTDEVICE rid{};
-                    rid.usUsagePage = 0x01;
-                    rid.usUsage = 0x02;
-                    rid.dwFlags = RIDEV_INPUTSINK;
-                    rid.hwndTarget = hwnd;
-                    rawMouseRegistered = (RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE);
-                    mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, hInst, 0);
+
+                auto installLocalHooks = [&]() {
+                    if (!hook) {
+                        hook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKbProc, hInst, 0);
+                    }
+                    if (uhidActive) {
+                        if (!rawMouseRegistered) {
+                            RAWINPUTDEVICE rid{};
+                            rid.usUsagePage = 0x01;
+                            rid.usUsage = 0x02;
+                            rid.dwFlags = RIDEV_INPUTSINK;
+                            rid.hwndTarget = hwnd;
+                            rawMouseRegistered = (RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE);
+                        }
+                        if (!mouseHook) {
+                            mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, hInst, 0);
+                        }
+                    }
+                    g_unprivileged_uhid_hook_active.store(uhidActive, std::memory_order_relaxed);
+                };
+
+                {
+                    HWND stopBtn = host_gui_stop_btn().load(std::memory_order_relaxed);
+                    HWND guiWnd = host_gui_hwnd().load(std::memory_order_relaxed);
+                    RECT sr{};
+                    bool stopVis = false;
+                    if (stopBtn && IsWindow(stopBtn) && IsWindowVisible(stopBtn) && (!guiWnd || !IsIconic(guiWnd))) {
+                        stopVis = (GetWindowRect(stopBtn, &sr) != FALSE);
+                    }
+                    usingHelperHook = helperHookClient.start(compute_shared_hook_flags(), hwnd, stopVis ? &sr : nullptr, stopVis);
+                }
+                if (usingHelperHook) {
+                    g_unprivileged_uhid_hook_active.store(false, std::memory_order_relaxed);
+                    DESK2XR_LOG_INFO("[kb_bridge] Using UIAccess+HighIL input hook helper (UIPI-safe)");
+                } else {
+                    installLocalHooks();
+                    DESK2XR_LOG_INFO("[kb_bridge] Using local Medium-IL input hooks (fallback)");
                 }
                 wasSecureDesktop = SysBridgeClient::instance().is_raw_secure_desktop_active() ||
                                    is_current_input_desktop_non_default();
                 SetTimer(hwnd, TIMER_ID, 100, nullptr);
 
-                MSG msg{};
-                while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                bool quitLoop = false;
+                while (!quitLoop) {
+                    while (usingHelperHook && helperHookClient.is_active()) {
+                        UiAccessInputEvent ev{};
+                        if (!helperHookClient.pop_event(ev)) break;
+                        handle_helper_event(ev);
+                    }
+                    HANDLE waitHandles[2]{};
+                    DWORD waitCount = 0;
+                    if (usingHelperHook && helperHookClient.is_active()) {
+                        if (HANDLE hData = helperHookClient.data_event()) waitHandles[waitCount++] = hData;
+                        if (HANDLE hExit = helperHookClient.exited_event()) waitHandles[waitCount++] = hExit;
+                    }
+                    DWORD wr = MsgWaitForMultipleObjectsEx(
+                        waitCount, waitCount > 0 ? waitHandles : nullptr,
+                        waitCount > 0 ? 50u : INFINITE,
+                        QS_ALLINPUT, MWMO_INPUTAVAILABLE
+                    );
+                    if (usingHelperHook && helperHookClient.is_active() && wr < WAIT_OBJECT_0 + waitCount) {
+                        HANDLE hit = waitHandles[wr - WAIT_OBJECT_0];
+                        if (hit == helperHookClient.data_event()) {
+                            UiAccessInputEvent ev{};
+                            while (helperHookClient.pop_event(ev)) {
+                                handle_helper_event(ev);
+                            }
+                        } else if (hit == helperHookClient.exited_event()) {
+                            DESK2XR_LOG_WARN("[kb_bridge] UIAccess input hook helper exited unexpectedly -> falling back to local hooks");
+                            usingHelperHook = false;
+                            helperHookClient.stop();
+                            if (alive.load()) {
+                                installLocalHooks();
+                            }
+                        }
+                    }
+                    MSG msg{};
+                    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                        if (msg.message == WM_QUIT) {
+                            quitLoop = true;
+                            break;
+                        }
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
                 }
             }
 
             alive.store(false);
+            {
+                std::lock_guard<std::mutex> lk(active_mutex());
+                if (active_session_ctx() == this) {
+                    active_session_ctx() = nullptr;
+                }
+            }
+            g_unprivileged_uhid_hook_active.store(false, std::memory_order_relaxed);
+            usingHelperHook = false;
+            helperHookClient.stop();
             if (mouseHook) {
                 UnhookWindowsHookEx(mouseHook);
                 mouseHook = nullptr;

@@ -23,6 +23,7 @@
 #include "qr_encode.hpp"
 #include "gui_win.hpp"
 #include "sys_bridge_win.hpp"
+#include "uiaccess_input_hook_win.hpp"
 #include "crash_recovery_win.hpp"
 #include "qos_win.hpp"
 #include "logger_win.hpp"
@@ -145,6 +146,12 @@ int main(int argc, char** argv) {
             int brc = desk2xr::run_uiaccess_blackout_helper(hostPid);
             timeEndPeriod(1);
             return brc;
+        }
+        if (arg == "--uiaccess-input-hook" && i + 1 < argc) {
+            DWORD hostPid = static_cast<DWORD>(std::strtoul(argv[++i], nullptr, 10));
+            int ihrc = desk2xr::run_uiaccess_input_hook_helper(hostPid);
+            timeEndPeriod(1);
+            return ihrc;
         }
     }
 
@@ -307,10 +314,12 @@ int main(int argc, char** argv) {
             // Construct singletons BEFORE registering std::atexit so C++ LIFO destruction runs AFTER atexit.
             (void)desk2xr::HostLogger::instance();
             (void)desk2xr::BlackoutCursorManager::instance();
+            (void)desk2xr::WindowStagingManager::instance();
             (void)desk2xr::WindowAntiOcclusionManager::instance();
             (void)desk2xr::CrashGuardManager::instance();
 
             desk2xr::BlackoutCursorManager::recover_stale_blank_on_boot();
+            desk2xr::WindowStagingManager::recover_stale_on_boot();
             desk2xr::WindowAntiOcclusionManager::recover_stale_on_boot();
             desk2xr::ClearTypeGrayscaleGuard::recover_stale_on_boot();
             desk2xr::ScopedAudioEndpointSwitch::recover_stale_on_boot();
@@ -318,6 +327,7 @@ int main(int argc, char** argv) {
                 desk2xr::CrashGuardManager::instance().signal_clean_shutdown();
                 desk2xr::BlackoutCursorManager::instance().set_physical_blackout_active(false);
                 desk2xr::BlackoutCursorManager::instance().set_blanked(false);
+                desk2xr::WindowStagingManager::instance().restore_all();
                 desk2xr::WindowAntiOcclusionManager::instance().restore_all();
                 desk2xr::ClearTypeGrayscaleGuard::recover_stale_on_boot();
                 desk2xr::ScopedAudioEndpointSwitch::recover_stale_on_boot();
@@ -361,6 +371,7 @@ int main(int argc, char** argv) {
             desk2xr::CrashGuardManager::instance().signal_clean_shutdown();
             desk2xr::BlackoutCursorManager::instance().set_physical_blackout_active(false);
             desk2xr::BlackoutCursorManager::instance().set_blanked(false);
+            desk2xr::WindowStagingManager::instance().restore_all();
             desk2xr::WindowAntiOcclusionManager::instance().restore_all();
             desk2xr::ClearTypeGrayscaleGuard::recover_stale_on_boot();
             desk2xr::ScopedAudioEndpointSwitch::recover_stale_on_boot();
