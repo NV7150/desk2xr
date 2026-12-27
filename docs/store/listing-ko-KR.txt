@@ -13,15 +13,15 @@ https://github.com/Torch-Katsuragi/desk2xr/releases/latest
 - USB 유선: 별도 ADB 설치 없이 초저지연 자동 유선 브리지(Wi-Fi 없는 환경 지원).
 - 무중단 전환: 스트리밍 중 USB를 연결/해제해도 창을 닫지 않고 자동 전환.
 
-주요 기능 (v0.4.2):
+주요 기능 (v0.4.4):
 - Home Space 공존 및 선택형 Full Space 콕핏: 2계층 배치 프리셋, 6DoF 그룹 이동, 추종 모드, 부드러운 고개 돌림 투과(최대 12.5%, 정지 후 1.0초 유지).
-- App Window 모드 및 통합 작업 표시줄: 고정 앱과 실행 중인 창을 다중 창 배지 및 조작 가능한 호버 썸네일(× 닫기)로 통합 표시. 길게 누르거나 우클릭해 Windows 점프 목록을 열고, 시작/검색/빠른 설정, UAC/잠금 임시 창, 우클릭/드롭다운 온디맨드 GPU 오버레이, 작업 영역(rcWork) 자동 제한을 지원합니다.
+- App Window 모드 및 3OS 런처: Windows 작업 표시줄·macOS Dock(팝업 합성)·Ubuntu Linux Mutter/GNOME 즐겨찾기(Wayland CSD 크롭)를 중복 제거·호버 썸네일(× 닫기)·점프 목록으로 통합. VDD 없는 호스트의 Apps 탭 기본값, 비율 유지 Full Space 리사이즈, GPU 팝업 오버레이, rcWork 제한 및 재연결/해제 시 AR 전용·소등 복구 지원.
 - 3OS 멀티 KVM: 키보드/마우스 1세트로 Windows, macOS, Ubuntu, 네이티브 XR 앱을 넘나들며 텍스트·이미지·파일을 복사/붙여넣기.
 - AV1 및 10-bit HEVC 저지연 인코딩: 라이브 코덱 전환 및 광학 시스루용 순수 블랙 SDR 렌더링.
 - 가상 모니터(MttVDD) 및 AR 전용 모드: 최대 4개의 가상 디스플레이 생성, 실시간 비율 조정 및 드래그 배치.
 - Bluetooth 게임패드 및 양방향 오디오: ViGEmBus Xbox 360 컨트롤러 패스스루, 드라이버리스 PC 오디오 및 XR 마이크 전송.
 - AURA 화면→PC 전송: 가상 카메라, 전용 마이크, 3채널 믹서, F9 무손실 MP4 녹화로 OBS/Discord/Zoom 연동.
-- 3OS 원격 Lock PC 및 끊김 자동 잠금: 물리 화면을 끈 상태에서 연결이 끊기면 자동으로 PC를 잠금.
+- 3OS 원격 Lock PC·Lock/UAC 타일·자동 잠금: Apps 탭 Lock/UAC 타일, 3OS 잠금 화면 자동 열기(macOS 깨우기·ASCII 입력) 및 끊김 시 자동 잠금.
 - 35개 언어 UI 및 3OS 원탭 자동 업데이트: Windows·macOS·Ubuntu/Linux SHA-256 검증 업데이트. 로컬 통신 전용, 텔레메트리·계정 없음.
 - 앱별 공간 오디오(KDA2, 48kHz float32), 손바닥 제스처 바, 알림 릴레이, Win11 IME 후보 오버레이, 가려진 브라우저 영상 재생 유지 지원.
 

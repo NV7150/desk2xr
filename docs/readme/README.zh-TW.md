@@ -73,8 +73,8 @@ Google Play 封閉測試（`Alpha`）採**自助即時加入**，無需等待開
 - **即時 `AURA畫面→PC` 串流、虛擬攝影機與 3 聲道混音器**：無需開發者模式，直接在標準 `MediaProjection` 視窗中選擇全螢幕或單一應用程式並串流至 Windows 專用 GPU 預覽視窗。支援無重編碼 MP4 + AAC 錄影（`F9` → `Videos\Desk2XR`）、OBS / Discord / Zoom / Chrome / YouTube Studio 直接選用的 Windows 11 虛擬攝影機（`Desk2XR AURA Camera`）、專用 `Desk2XR Broadcast Mic`、`Spout2` 輸出、附即時 VU 錶的 3 聲道視覺化混音器（含防回音合併其他連線 PC/Mac 音訊的 `AURA 應用`、`AURA 麥克風`、`PC 聲音`），並自動同步串流端 AURA 的介面語言
 - **自 XR 端一鍵更新 3 OS 主機 & 35 種語言（`v0.4.2`）**：可於 XR 主畫面偵測 Windows、macOS（本機憑證重簽保留 TCC 權限）與 Ubuntu/Linux（可攜式替換與 `.deb` Polkit 輔助程式）更新，經 SHA-256 驗證後一鍵更新與自動重連；雙欄設定支援 35 種語言與意見回饋表單
 - **可選 Full Space 空間座艙（`v0.4.2`）**：預設維持 Home Space 並存體驗，按需切換至平滑轉頭透視（最大 12.5%、1.0 秒保留）、自訂副手掌心手勢列、Spatial Pose v2、恢復時手部追蹤自動重連、XR 預設選單、雙層配置預設、6DoF 整體移動、跟隨模式與焦點連動 PC 分頁切換
-- **App Window 模式、整合工作列、防遮蔽與 IME 候選疊加（`v0.4.2`）**：整合釘選程式與執行中視窗（多視窗徽章與可關閉縮圖）、原生跳躍清單、隨選 GPU 彈出疊加層（`#32768`、Chromium/Electron、Qt、WinUI3、WebView2）、動態防遮蔽維持背景瀏覽器/Electron/Firefox 影片流暢播放、0 Mbps 閒置保活、視野外限幀、零拷貝借用與奇數尺寸 1:1 裁切、通知轉送、藍牙鍵盤擷取、XR 軟鍵盤、Win11 IME 候選框疊加、`rcWork` 限制、`AURA View` 串流、開始/搜尋/快速設定與 UAC/鎖定暫時視窗，並支援 48kHz `float32` 與應用別空間音訊（`KDA2`）
-- **三系統遠端鎖定與斷線安全自動鎖定（`v0.4.2`）**：可由 XR 控制中心直接鎖定 Windows / macOS / Ubuntu Linux；在 AR 專用或實體螢幕關閉狀態下意外斷線恢復畫面時會自動鎖定
+- **App Window 模式、3 OS 啟動器、防遮蔽與 IME 候選疊加（`v0.4.4`）**：整合 Windows 工作列、macOS Dock（支援彈出視窗合成）、Ubuntu Linux Mutter `RecordWindow`（GNOME 最愛與 Wayland CSD 陰影裁切）的釘選程式與執行中視窗，具備去重比對、多視窗徽章、可關閉縮圖、無 VDD 非管理員主機預設開啟 Apps 分頁、Full Space 等比即時縮放、跳躍清單、GPU 疊加層、動態防遮蔽維持背景影片播放、0 Mbps 保活、視野外限幀、零拷貝與奇數尺寸 1:1 裁切、通知轉送、藍牙鍵盤擷取、安全 ASCII 軟鍵盤、Win11 IME 疊加、`rcWork` 限制及重連/解鎖後 AR 專用與自動關閉螢幕復原，並支援 48kHz `float32` 與應用別空間音訊（`KDA2`）
+- **三系統遠端鎖定、Lock/UAC 磚塊與自動鎖定（`v0.4.4`）**：可由 XR 控制中心鎖定 Windows / macOS / Ubuntu Linux，支援三系統鎖定畫面自動開啟（含 Apps 分頁 Lock/UAC 磚塊、macOS 鎖定喚醒與 ASCII 按鍵輸入）與意外斷線自動鎖定
 
 ## 配置範例：多 PC 空間 KVM
 
