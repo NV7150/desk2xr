@@ -200,6 +200,12 @@ inline void Desk2XRHostServer::udp_discovery_loop() {
                     if (isEncrypted || prev == 0 || static_cast<int32_t>(pktSeq - prev) > 0) {
                         target->lastSeq.store(pktSeq, std::memory_order_relaxed);
                         bool secNow = target->showingSecure.load(std::memory_order_relaxed);
+                        if (!secNow &&
+                            (target->isWindowStream.load(std::memory_order_relaxed) ||
+                             target->isShellTaskbarStream.load(std::memory_order_relaxed)) &&
+                            SysBridgeClient::instance().is_raw_secure_desktop_active()) {
+                            continue;
+                        }
                         if (secNow && !SysBridgeClient::instance().is_secure_desktop_control_allowed()) {
                             continue;
                         }
@@ -222,6 +228,12 @@ inline void Desk2XRHostServer::udp_discovery_loop() {
                     if (isEncrypted || prev == 0 || static_cast<int32_t>(pktSeq - prev) > 0) {
                         target->lastSeq.store(pktSeq, std::memory_order_relaxed);
                         bool secNow = target->showingSecure.load(std::memory_order_relaxed);
+                        if (!secNow &&
+                            (target->isWindowStream.load(std::memory_order_relaxed) ||
+                             target->isShellTaskbarStream.load(std::memory_order_relaxed)) &&
+                            SysBridgeClient::instance().is_raw_secure_desktop_active()) {
+                            continue;
+                        }
                         if (secNow && !SysBridgeClient::instance().is_secure_desktop_control_allowed()) {
                             continue;
                         }

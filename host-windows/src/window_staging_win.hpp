@@ -413,6 +413,10 @@ inline bool is_window_eligible_for_staging(HWND hw, DWORD selfPid, const std::ve
             return false;
         }
     }
+    if (anti_occlusion_detail::is_excluded_security_or_lock_process_lower(
+            ascii_lower_copy(get_process_basename(hw)))) {
+        return false;
+    }
     // Reuse borderless fullscreen game guard so games are never moved across monitors.
     const RECT visRc = anti_occlusion_detail::query_visible_rect(hw);
     const LONG_PTR style = GetWindowLongPtrW(hw, GWL_STYLE);

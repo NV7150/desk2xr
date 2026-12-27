@@ -469,6 +469,26 @@ inline bool is_xr_view_preview_hwnd(HWND hwnd) {
     return _wcsicmp(clsBuf, L"Desk2XR_XrViewWindowClass") == 0;
 }
 
+inline bool is_security_or_lock_ui_window(HWND hwnd, const std::string& procName) {
+    const std::string procLow = ascii_lower_copy(procName);
+    if (procLow == "lockapp.exe" ||
+        procLow == "logonui.exe" ||
+        procLow == "consent.exe" ||
+        procLow == "credentialuibroker.exe") {
+        return true;
+    }
+    if (hwnd && IsWindow(hwnd)) {
+        wchar_t clsBuf[96]{};
+        if (GetClassNameW(hwnd, clsBuf, ARRAYSIZE(clsBuf)) > 0) {
+            if (_wcsicmp(clsBuf, L"LogonUI Logon Window") == 0 ||
+                _wcsicmp(clsBuf, L"Credential Dialog Xaml Host") == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentProcessId()) {
     std::vector<WindowSource> list;
     struct Ctx {
@@ -520,10 +540,14 @@ inline std::vector<WindowSource> enumerate_windows(DWORD selfPid = GetCurrentPro
         if (should_merge_owned_secondary_window_into_owner(hwnd, iconic, style, exStyle, w, h, c->includeSecondary)) {
             return TRUE;
         }
+        std::string procName = get_process_basename(hwnd);
+        if (is_security_or_lock_ui_window(hwnd, procName)) {
+            return TRUE;
+        }
         WindowSource ws;
         ws.id = format_hwnd_hex_id(hwnd);
         ws.title = wide_to_utf8(titleW);
-        ws.process_name = get_process_basename(hwnd);
+        ws.process_name = std::move(procName);
         ws.hwnd = hwnd;
         ws.rect = rc;
         ws.width = w;

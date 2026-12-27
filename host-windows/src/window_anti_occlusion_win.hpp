@@ -109,10 +109,20 @@ inline bool is_excluded_system_or_overlay_class(const wchar_t* cls) {
            _wcsicmp(cls, L"CursorWindow") == 0 ||
            _wcsicmp(cls, L"#32768") == 0 ||
            _wcsicmp(cls, L"TaskListThumbnailWnd") == 0 ||
+           _wcsicmp(cls, L"LogonUI Logon Window") == 0 ||
+           _wcsicmp(cls, L"Credential Dialog Xaml Host") == 0 ||
+           _wcsicmp(cls, L"Desk2XRPhysicalBlackoutWnd") == 0 ||
            _wcsicmp(cls, L"Desk2XR_BlackoutOverlay") == 0 ||
            _wcsicmp(cls, L"Desk2XR_HandwritingCanvas") == 0 ||
            _wcsicmp(cls, L"Desk2XR_StagingOpaqueBarrier") == 0 ||
            _wcsicmp(cls, L"Desk2XRImeCaptureWnd") == 0;
+}
+
+inline bool is_excluded_security_or_lock_process_lower(const std::string& procLow) {
+    return procLow == "lockapp.exe" ||
+           procLow == "logonui.exe" ||
+           procLow == "consent.exe" ||
+           procLow == "credentialuibroker.exe";
 }
 
 inline void poke_window_frame_changed(HWND hw) {
@@ -200,6 +210,10 @@ inline bool is_eligible_anti_occlusion_window(
         if (anti_occlusion_detail::is_excluded_system_or_overlay_class(clsBuf)) {
             return false;
         }
+    }
+    if (anti_occlusion_detail::is_excluded_security_or_lock_process_lower(
+            ascii_lower_copy(get_process_basename(hw)))) {
+        return false;
     }
 
     RECT visRc = anti_occlusion_detail::query_visible_rect(hw);

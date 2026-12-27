@@ -2742,13 +2742,60 @@ inline int run_self_test() {
                          !detail::is_exe_basename_lock_cover(L"C:\\Windows\\System32\\LockAppHelper.exe") &&
                          !detail::is_exe_basename_lock_cover(nullptr);
             bool liveUnlockedOk = !detail::is_lock_cover_active_on_current_thread_desktop();
+            // Security/lock UI protection & cross-desktop HWND safety guards
+            bool secUiExeOk = detail::is_exe_basename_security_or_lock_ui(L"C:\\Windows\\SystemApps\\Microsoft.LockApp_cw5n1h2txyewy\\LockApp.exe") &&
+                              detail::is_exe_basename_security_or_lock_ui(L"C:\\Windows\\System32\\LogonUI.exe") &&
+                              detail::is_exe_basename_security_or_lock_ui(L"C:\\Windows\\System32\\consent.exe") &&
+                              detail::is_exe_basename_security_or_lock_ui(L"C:\\Windows\\System32\\CredentialUIBroker.exe") &&
+                              !detail::is_exe_basename_security_or_lock_ui(L"C:\\Windows\\explorer.exe") &&
+                              !detail::is_exe_basename_security_or_lock_ui(L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe") &&
+                              !detail::is_exe_basename_security_or_lock_ui(L"C:\\Windows\\System32\\Taskmgr.exe") &&
+                              !detail::is_exe_basename_security_or_lock_ui(nullptr);
+            bool secUiClsOk = detail::is_security_or_lock_ui_class_w(L"LogonUI Logon Window") &&
+                              detail::is_security_or_lock_ui_class_w(L"Credential Dialog Xaml Host") &&
+                              !detail::is_security_or_lock_ui_class_w(L"Chrome_WidgetWin_1") &&
+                              !detail::is_security_or_lock_ui_class_w(L"TaskManagerWindow") &&
+                              !detail::is_security_or_lock_ui_class_w(nullptr);
+            bool deskNameOk = detail::is_default_interactive_desktop_name(L"Default") &&
+                              detail::is_default_interactive_desktop_name(L"default") &&
+                              !detail::is_default_interactive_desktop_name(L"Winlogon") &&
+                              !detail::is_default_interactive_desktop_name(L"Default:LockApp") &&
+                              !detail::is_default_interactive_desktop_name(L"");
+            HWND fakeHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x12345678u));
+            HWND tmpTestHwnd = CreateWindowExW(0, L"STATIC", L"Desk2XRDeskGuardTest", WS_POPUP,
+                                               0, 0, 16, 16, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            bool onDeskOk = !detail::is_hwnd_on_current_thread_desktop(nullptr) &&
+                            (!IsWindow(fakeHwnd) && !detail::is_hwnd_on_current_thread_desktop(fakeHwnd)) &&
+                            (tmpTestHwnd == nullptr || detail::is_hwnd_on_current_thread_desktop(tmpTestHwnd));
+            HWND topWin = GetTopWindow(nullptr);
+            bool zWalkMissingTargetOk = IsWindow(fakeHwnd) || topWin == nullptr ||
+                                        !detail::is_hwnd_above_target_in_z_order(topWin, fakeHwnd, fakeHwnd);
+            if (tmpTestHwnd) DestroyWindow(tmpTestHwnd);
+            bool antiOccExclOk = anti_occlusion_detail::is_excluded_system_or_overlay_class(L"LogonUI Logon Window") &&
+                                 anti_occlusion_detail::is_excluded_system_or_overlay_class(L"Credential Dialog Xaml Host") &&
+                                 anti_occlusion_detail::is_excluded_system_or_overlay_class(L"Desk2XRPhysicalBlackoutWnd") &&
+                                 anti_occlusion_detail::is_excluded_security_or_lock_process_lower("lockapp.exe") &&
+                                 anti_occlusion_detail::is_excluded_security_or_lock_process_lower("logonui.exe") &&
+                                 anti_occlusion_detail::is_excluded_security_or_lock_process_lower("consent.exe") &&
+                                 anti_occlusion_detail::is_excluded_security_or_lock_process_lower("credentialuibroker.exe") &&
+                                 !anti_occlusion_detail::is_excluded_security_or_lock_process_lower("chrome.exe") &&
+                                 !anti_occlusion_detail::is_excluded_security_or_lock_process_lower("taskmgr.exe");
+            bool cachedHoldOk = should_hold_cached_secure_frame(true, 0) &&
+                                should_hold_cached_secure_frame(true, kMaxCachedSecureFrameHoldMs) &&
+                                !should_hold_cached_secure_frame(true, kMaxCachedSecureFrameHoldMs + 1) &&
+                                !should_hold_cached_secure_frame(false, 0);
             if (!(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 &&
-                  h1 && h2 && h3 && h4 && h5 && exeOk && liveUnlockedOk)) {
-                std::fprintf(stderr, "FAIL [SysBridgeDesktopPollState]: %d%d%d%d%d%d%d%d%d%d handoff=%d%d%d%d%d exe=%d unlocked=%d\n",
+                  h1 && h2 && h3 && h4 && h5 && exeOk && liveUnlockedOk &&
+                  secUiExeOk && secUiClsOk && deskNameOk && onDeskOk && zWalkMissingTargetOk &&
+                  antiOccExclOk && cachedHoldOk)) {
+                std::fprintf(stderr, "FAIL [SysBridgeDesktopPollState]: %d%d%d%d%d%d%d%d%d%d handoff=%d%d%d%d%d exe=%d unlocked=%d secUi=%d%d desk=%d onDesk=%d zMiss=%d antiOcc=%d hold=%d\n",
                              ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10,
-                             h1, h2, h3, h4, h5, exeOk, liveUnlockedOk);
+                             h1, h2, h3, h4, h5, exeOk, liveUnlockedOk,
+                             secUiExeOk, secUiClsOk, deskNameOk, onDeskOk, zWalkMissingTargetOk,
+                             antiOccExclOk, cachedHoldOk);
                 return 97;
             }
+            std::printf("PASS [CrossDesktopAndLockUiGuards]: security UI exclusions, desktop check, Z-walk target guard, and cached hold timeout verified\n");
         }
         // Regression: D2X_TYPE_CTRL_SECURE_DESKTOP (5 bytes) round-trips over V2SessionCiphers H2C D2X_CHAN_CONTROL
         {

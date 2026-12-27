@@ -41,6 +41,18 @@ inline bool is_input_desktop_non_default() {
     return GetLastError() == ERROR_ACCESS_DENIED;
 }
 
+inline constexpr int64_t kMaxCachedSecureFrameHoldMs = 2500;
+
+inline bool should_hold_cached_secure_frame(
+    bool sawLiveSecureVideoSinceEnter,
+    int64_t msSinceLastLiveSecureVideo,
+    int64_t maxHoldMs = kMaxCachedSecureFrameHoldMs
+) noexcept {
+    return sawLiveSecureVideoSinceEnter &&
+           msSinceLastLiveSecureVideo >= 0 &&
+           msSinceLastLiveSecureVideo <= maxHoldMs;
+}
+
 inline bool is_host_currently_locked() {
     if (SysBridgeClient::instance().is_raw_secure_desktop_active() || is_input_desktop_non_default()) return true;
     return detail::is_lock_cover_active_on_current_thread_desktop();
@@ -335,6 +347,13 @@ inline bool test_secure_desktop_transition_self_test() {
     if (st.verify_post_unlock_frame(t3 + std::chrono::milliseconds(500), 103, checkContent) !=
         SecureDesktopTransition::VerifyResult::ConfirmedNonBlack ||
         st.has_pending_post_unlock_verify() || st.forceFreshD3dOnRebind) {
+        return false;
+    }
+    if (!should_hold_cached_secure_frame(true, 0) ||
+        !should_hold_cached_secure_frame(true, kMaxCachedSecureFrameHoldMs) ||
+        should_hold_cached_secure_frame(true, kMaxCachedSecureFrameHoldMs + 1) ||
+        should_hold_cached_secure_frame(false, 0) ||
+        should_hold_cached_secure_frame(true, -1)) {
         return false;
     }
     return true;

@@ -2285,8 +2285,28 @@ inline bool is_windows_shell_surface_window(HWND hw) {
             _wcsicmp(clsBuf, L"Progman") == 0 ||
             _wcsicmp(clsBuf, L"WorkerW") == 0 ||
             _wcsicmp(clsBuf, L"Windows.UI.Core.CoreWindow") == 0 ||
-            _wcsicmp(clsBuf, L"XamlExplorerHostIslandWindow") == 0) {
+            _wcsicmp(clsBuf, L"XamlExplorerHostIslandWindow") == 0 ||
+            _wcsicmp(clsBuf, L"LogonUI Logon Window") == 0 ||
+            _wcsicmp(clsBuf, L"Credential Dialog Xaml Host") == 0 ||
+            _wcsicmp(clsBuf, L"Desk2XRPhysicalBlackoutWnd") == 0) {
             return true;
+        }
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hw, &pid);
+    if (pid != 0) {
+        std::wstring img = window_tools_detail::query_process_image_path_w(pid);
+        if (!img.empty()) {
+            const wchar_t* base = img.c_str();
+            for (const wchar_t* p = img.c_str(); *p; ++p) {
+                if (*p == L'\\' || *p == L'/') base = p + 1;
+            }
+            if (_wcsicmp(base, L"LockApp.exe") == 0 ||
+                _wcsicmp(base, L"LogonUI.exe") == 0 ||
+                _wcsicmp(base, L"consent.exe") == 0 ||
+                _wcsicmp(base, L"CredentialUIBroker.exe") == 0) {
+                return true;
+            }
         }
     }
     return false;

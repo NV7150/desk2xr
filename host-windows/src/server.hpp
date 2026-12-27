@@ -849,32 +849,35 @@ private:
                 send_http_json(s, 404, "Not Found", "{\"ok\":false,\"error\":\"window_not_found\"}");
                 return;
             }
-            if (IsIconic(targetHwnd)) {
-                ShowWindow(targetHwnd, SW_RESTORE);
-                Sleep(30);
-                if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &targetRect, sizeof(targetRect)))) {
-                    GetWindowRect(targetHwnd, &targetRect);
+            const bool hostLockedAtStart = is_host_currently_locked();
+            if (!hostLockedAtStart) {
+                if (IsIconic(targetHwnd)) {
+                    ShowWindow(targetHwnd, SW_RESTORE);
+                    Sleep(30);
+                    if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &targetRect, sizeof(targetRect)))) {
+                        GetWindowRect(targetHwnd, &targetRect);
+                    }
                 }
-            }
-            auto protectedStreamHwnds = collect_active_streamed_window_hwnds();
-            force_app_window_foreground_and_z_top(
-                targetHwnd,
-                nullptr,
-                [&protectedStreamHwnds](HWND hw) {
-                    return SysBridgeClient::instance().focus_window(hw, protectedStreamHwnds);
-                }
-            );
-            if (clamp_app_window_inside_work_area(
+                auto protectedStreamHwnds = collect_active_streamed_window_hwnds();
+                force_app_window_foreground_and_z_top(
                     targetHwnd,
-                    /*ignoreMouseButtons=*/true,
                     nullptr,
-                    nullptr,
-                    [](HWND hw, int x, int y, int cx, int cy, UINT fl) {
-                        return SysBridgeClient::instance().set_window_pos(hw, x, y, cx, cy, fl);
-                    })) {
-                Sleep(20);
-                if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &targetRect, sizeof(targetRect)))) {
-                    GetWindowRect(targetHwnd, &targetRect);
+                    [&protectedStreamHwnds](HWND hw) {
+                        return SysBridgeClient::instance().focus_window(hw, protectedStreamHwnds);
+                    }
+                );
+                if (clamp_app_window_inside_work_area(
+                        targetHwnd,
+                        /*ignoreMouseButtons=*/true,
+                        nullptr,
+                        nullptr,
+                        [](HWND hw, int x, int y, int cx, int cy, UINT fl) {
+                            return SysBridgeClient::instance().set_window_pos(hw, x, y, cx, cy, fl);
+                        })) {
+                    Sleep(20);
+                    if (FAILED(DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &targetRect, sizeof(targetRect)))) {
+                        GetWindowRect(targetHwnd, &targetRect);
+                    }
                 }
             }
         }
@@ -1090,8 +1093,13 @@ private:
                 }
             }
         } else if (initialRawSecure) {
-            curW = static_cast<uint32_t>(std::max<LONG>(64, targetRect.right - targetRect.left));
-            curH = static_cast<uint32_t>(std::max<LONG>(64, targetRect.bottom - targetRect.top));
+            if (isShellTaskbar && useSystrayGpuCrop) {
+                curW = 640u;
+                curH = 256u;
+            } else {
+                curW = static_cast<uint32_t>(std::max<LONG>(64, targetRect.right - targetRect.left));
+                curH = static_cast<uint32_t>(std::max<LONG>(64, targetRect.bottom - targetRect.top));
+            }
             initEncW = curW;
             initEncH = curH;
             D3D11_TEXTURE2D_DESC td{};
@@ -1381,6 +1389,7 @@ private:
         };
         auto clampTargetWindowInWorkArea = [&](bool ignoreButtons) -> bool {
             if (!isWindow || !targetHwnd || !IsWindow(targetHwnd)) return false;
+            if (is_host_currently_locked()) return false;
             if (WindowStagingManager::instance().is_hwnd_staged(targetHwnd)) return false;
             if (clamp_app_window_inside_work_area(targetHwnd, ignoreButtons, nullptr, nullptr, sysSwpFn)) {
                 resolveRealtimeTargetRect(false);
@@ -1395,6 +1404,7 @@ private:
         };
         auto ensureTargetWindowForeground = [&](const POINT* optHitPt = nullptr) {
             if (!isWindow || !targetHwnd || !IsWindow(targetHwnd)) return;
+            if (is_host_currently_locked()) return;
             RECT rectBefore{};
             const bool hadRectBefore = (GetWindowRect(targetHwnd, &rectBefore) != FALSE);
             sync_app_window_anti_occlusion(true, targetHwnd);
@@ -1420,6 +1430,12 @@ private:
             sync_app_window_anti_occlusion(true, targetHwnd);
         };
 
+        auto isNonSecureStreamInputBlockedByLock = [&]() -> bool {
+            return (isWindow || isShellTaskbar) &&
+                   !streamShowingSecure.load(std::memory_order_relaxed) &&
+                   is_host_currently_locked();
+        };
+
         auto processStreamV2Message = [&](uint8_t chan, uint16_t msgType, const std::vector<uint8_t>& plain) {
             if (chan == D2X_CHAN_FEEDBACK &&
                 msgType == D2X_TYPE_FEEDBACK_METRICS &&
@@ -1432,6 +1448,10 @@ private:
                 abr->on_client_feedback(fb);
             } else if (chan == D2X_CHAN_DECK &&
                        plain.size() == sizeof(D2xDeckPayload)) {
+                if (isNonSecureStreamInputBlockedByLock()) {
+                    m_deckCtrl.release_all();
+                    return;
+                }
                 D2xDeckPayload dk{};
                 std::memcpy(&dk, plain.data(), sizeof(dk));
                 auto nowTp = std::chrono::steady_clock::now();
@@ -1523,6 +1543,9 @@ private:
             } else if (pkt.cmd == KDI_CMD_MOUSE_REL) {
                 const int64_t relMs = now_steady_ms();
                 lastStreamInputMs.store(relMs);
+                if (isNonSecureStreamInputBlockedByLock()) {
+                    return;
+                }
                 if (streamShowingSecure.load(std::memory_order_relaxed) &&
                     !SysBridgeClient::instance().is_secure_desktop_control_allowed()) {
                     return;
@@ -1551,6 +1574,9 @@ private:
             } else if (pkt.cmd >= KDI_CMD_MOUSE_MOVE) {
                 lastStreamInputMs.store(now_steady_ms());
                 if (pkt.cmd <= KDI_CMD_MOUSE_WHEEL || pkt.cmd == KDI_CMD_MOUSE_HWHEEL) {
+                    if (isNonSecureStreamInputBlockedByLock()) {
+                        return;
+                    }
                     if (pkt.cmd == KDI_CMD_MOUSE_UP &&
                         streamCursorLocked.load(std::memory_order_acquire) &&
                         !streamShowingSecure.load(std::memory_order_relaxed)) {
@@ -1635,6 +1661,10 @@ private:
                         schedulePostDragClampIfWindow();
                     }
                 } else if (pkt.cmd >= KDI_CMD_TOUCH_DOWN && pkt.cmd <= KDI_CMD_TOUCH_CANCEL) {
+                    if (isNonSecureStreamInputBlockedByLock()) {
+                        m_touchInjector.cancel_session(streamSessionId);
+                        return;
+                    }
                     if (streamShowingSecure.load()) {
                         int slotIdx = static_cast<int>(pkt.button_or_delta & 0xFF);
                         if (slotIdx == 0 && SysBridgeClient::instance().is_secure_desktop_control_allowed()) {
@@ -1725,6 +1755,12 @@ private:
                     uint16_t vk = raw & 0xFFu;
                     bool isDown = (raw & 0x0100u) != 0;
                     bool isExt = (raw & 0x0200u) != 0;
+                    if (isNonSecureStreamInputBlockedByLock()) {
+                        if (!isDown && heldKeys.held_count() > 0) {
+                            heldKeys.release_all();
+                        }
+                        return;
+                    }
                     if (isDown && vk == 'L') {
                         const uint8_t deckMods = m_deckCtrl.held_mask();
                         const bool winMod = heldKeys.is_win_held() || ((deckMods & D2X_MOD_WIN) != 0);
@@ -1868,6 +1904,7 @@ private:
         auto rawSecureEnteredAt = tStart;
         bool sentPlaceholderSinceSecureEnter = false;
         bool sawLiveSecureVideoSinceEnter = false;
+        auto lastLiveSecureVideoAt = tStart;
         std::vector<uint8_t> secureBgra;
         uint64_t lastSecureShmSeq = 0;
 
@@ -2194,6 +2231,7 @@ private:
                     rawSecureEnteredAt = secNow;
                     sentPlaceholderSinceSecureEnter = false;
                     sawLiveSecureVideoSinceEnter = false;
+                    lastLiveSecureVideoAt = secNow;
                     cap.stop();
                     wgcNeedsInitialBind = true;
                     forceIdrFlag.store(true);
@@ -2210,7 +2248,7 @@ private:
                 }
                 bool canShowSecure = SysBridgeClient::instance().is_secure_desktop_control_allowed();
                 bool sysBridgeAvail = SysBridgeClient::instance().is_available();
-                bool sysOperational = canShowSecure && sysBridgeAvail;
+                bool sysOperational = !isShellTaskbar && canShowSecure && sysBridgeAvail;
                 streamShowingSecure.store(sysOperational);
                 udpTarget->showingSecure.store(sysOperational);
                 bool haveLiveSecureVideo = false;
@@ -2249,6 +2287,7 @@ private:
                     if (nonBlackSys && gpu.frameCopy) {
                         haveLiveSecureVideo = true;
                         sawLiveSecureVideoSinceEnter = true;
+                        lastLiveSecureVideoAt = secNow;
                         sentPlaceholderSinceSecureEnter = false;
                         {
                             std::lock_guard<std::mutex> lk(secureGeomMtx);
@@ -2309,7 +2348,11 @@ private:
                     }
                 }
                 if (!haveLiveSecureVideo && encoderReady && curW > 0 && curH > 0) {
-                    if (!isShellTaskbar && sawLiveSecureVideoSinceEnter && sysOperational && gpu.frameCopy) {
+                    const int64_t msSinceLive = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        secNow - lastLiveSecureVideoAt).count();
+                    const bool holdCachedLive = !isShellTaskbar && sysOperational && gpu.frameCopy &&
+                                                should_hold_cached_secure_frame(sawLiveSecureVideoSinceEnter, msSinceLive);
+                    if (holdCachedLive) {
                         const bool wantKeepaliveIdr = forceIdrFlag.load(std::memory_order_relaxed);
                         if (wantKeepaliveIdr || (secNow - lastEncode) >= std::chrono::milliseconds(250)) {
                             if (forceIdrFlag.exchange(false)) {
@@ -2341,6 +2384,10 @@ private:
                             }
                         }
                     } else {
+                        if (sawLiveSecureVideoSinceEnter) {
+                            sawLiveSecureVideoSinceEnter = false;
+                            sentPlaceholderSinceSecureEnter = false;
+                        }
                         const bool dueNow = (framesSent == 0) ||
                                             !sentPlaceholderSinceSecureEnter ||
                                             ((secNow - lastEncode) >= std::chrono::milliseconds(350));
@@ -3863,6 +3910,7 @@ private:
     }
     std::atomic<int64_t> m_lastAntiOcclusionSyncMs{ 0 };
     void sync_app_window_anti_occlusion(bool forceImmediate = false, HWND focusHintHwnd = nullptr) {
+        if (is_host_currently_locked()) return;
         const int64_t nowMs = anti_occlusion_detail::steady_now_ms();
         if (!forceImmediate) {
             const int64_t prevMs = m_lastAntiOcclusionSyncMs.load(std::memory_order_relaxed);

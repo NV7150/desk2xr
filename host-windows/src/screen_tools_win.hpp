@@ -69,7 +69,7 @@ inline bool is_secure_desktop_for_blackout() {
             }
         }
     }
-    return false;
+    return detail::is_lock_cover_active_on_current_thread_desktop();
 }
 
 inline std::wstring blackout_helper_ready_event_name(DWORD pid) {

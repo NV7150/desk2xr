@@ -805,6 +805,72 @@ inline bool is_exe_basename_lock_cover(const wchar_t* path) {
             _wcsicmp(base, L"LogonUI.exe") == 0);
 }
 
+inline bool is_exe_basename_security_or_lock_ui(const wchar_t* path) {
+    if (is_exe_basename_lock_cover(path)) return true;
+    if (!path || !*path) return false;
+    const wchar_t* base = path;
+    for (const wchar_t* p = path; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') {
+            base = p + 1;
+        }
+    }
+    return (_wcsicmp(base, L"consent.exe") == 0 ||
+            _wcsicmp(base, L"CredentialUIBroker.exe") == 0);
+}
+
+inline bool is_security_or_lock_ui_class_w(const wchar_t* cls) {
+    if (!cls || !*cls) return false;
+    return (_wcsicmp(cls, L"LogonUI Logon Window") == 0 ||
+            _wcsicmp(cls, L"Credential Dialog Xaml Host") == 0);
+}
+
+inline bool is_hwnd_security_or_lock_ui(HWND hw) {
+    if (!hw || !IsWindow(hw)) return false;
+    wchar_t clsBuf[96]{};
+    if (GetClassNameW(hw, clsBuf, ARRAYSIZE(clsBuf)) > 0 &&
+        is_security_or_lock_ui_class_w(clsBuf)) {
+        return true;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hw, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return false;
+    wchar_t exePath[MAX_PATH * 2]{};
+    DWORD cch = ARRAYSIZE(exePath);
+    bool match = false;
+    if (QueryFullProcessImageNameW(hProc, 0, exePath, &cch)) {
+        match = is_exe_basename_security_or_lock_ui(exePath);
+    }
+    CloseHandle(hProc);
+    return match;
+}
+
+inline bool is_default_interactive_desktop_name(const std::wstring& deskName) {
+    return !deskName.empty() && _wcsicmp(deskName.c_str(), L"Default") == 0;
+}
+
+inline bool is_hwnd_on_current_thread_desktop(HWND hw) {
+    if (!hw || !IsWindow(hw)) return false;
+    HWND root = GetAncestor(hw, GA_ROOT);
+    if (!root) root = hw;
+    HDESK curDesk = GetThreadDesktop(GetCurrentThreadId());
+    if (!curDesk) return false;
+    struct SearchCtx {
+        HWND target;
+        bool found;
+    } ctx{ root, false };
+    EnumDesktopWindows(curDesk, [](HWND cand, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<SearchCtx*>(lp);
+        if (cand == c->target) {
+            c->found = true;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
+}
+
 inline bool is_hwnd_uncloaked_lock_cover(HWND hw) {
     if (!hw || !IsWindow(hw) || !IsWindowVisible(hw) || IsIconic(hw)) return false;
     DWORD cloaked = 0;
@@ -838,7 +904,7 @@ inline bool is_lock_cover_active_on_current_thread_desktop() {
         if (root && root != fg && is_hwnd_uncloaked_lock_cover(root)) return true;
     }
     // Fallback for transient null foreground while lock/wake focus settles.
-    const wchar_t* kClasses[] = { L"Windows.UI.Core.CoreWindow", L"ApplicationFrameWindow" };
+    const wchar_t* kClasses[] = { L"Windows.UI.Core.CoreWindow", L"ApplicationFrameWindow", L"LogonUI Logon Window" };
     for (const wchar_t* cls : kClasses) {
         HWND cur = nullptr;
         for (int i = 0; i < 32; ++i) {
@@ -1102,6 +1168,7 @@ inline RECT query_hwnd_visible_rect(HWND hw) {
 
 inline bool is_non_occluding_system_or_overlay_hwnd(HWND hw) {
     if (!hw || !IsWindow(hw) || !IsWindowVisible(hw) || IsIconic(hw)) return true;
+    if (is_hwnd_security_or_lock_ui(hw)) return true;
     const LONG_PTR exStyle = GetWindowLongPtrW(hw, GWL_EXSTYLE);
     if ((exStyle & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == (WS_EX_LAYERED | WS_EX_TRANSPARENT)) {
         return true;
@@ -1124,8 +1191,13 @@ inline bool is_non_occluding_system_or_overlay_hwnd(HWND hw) {
             _wcsicmp(clsBuf, L"MSCTFIME UI") == 0 ||
             _wcsicmp(clsBuf, L"tooltips_class32") == 0 ||
             _wcsicmp(clsBuf, L"CursorWindow") == 0 ||
+            _wcsicmp(clsBuf, L"LogonUI Logon Window") == 0 ||
+            _wcsicmp(clsBuf, L"Credential Dialog Xaml Host") == 0 ||
+            _wcsicmp(clsBuf, L"Desk2XRPhysicalBlackoutWnd") == 0 ||
             _wcsicmp(clsBuf, L"Desk2XR_BlackoutOverlay") == 0 ||
-            _wcsicmp(clsBuf, L"Desk2XR_HandwritingCanvas") == 0) {
+            _wcsicmp(clsBuf, L"Desk2XR_HandwritingCanvas") == 0 ||
+            _wcsicmp(clsBuf, L"Desk2XR_StagingOpaqueBarrier") == 0 ||
+            _wcsicmp(clsBuf, L"Desk2XRImeCaptureWnd") == 0) {
             return true;
         }
     }
@@ -1186,10 +1258,11 @@ inline bool does_hwnd_belong_to_focus_root(HWND cand, HWND rootTarget) {
 
 inline bool is_hwnd_above_target_in_z_order(HWND cand, HWND focusHwnd, HWND targetRoot) {
     if (!cand || !IsWindow(cand)) return false;
+    bool seenCand = false;
     int steps = 0;
-    for (HWND cur = GetTopWindow(nullptr); cur && steps < 256; cur = GetWindow(cur, GW_HWNDNEXT), ++steps) {
-        if (cur == focusHwnd || cur == targetRoot) return false;
-        if (cur == cand) return true;
+    for (HWND cur = GetTopWindow(nullptr); cur && steps < 512; cur = GetWindow(cur, GW_HWNDNEXT), ++steps) {
+        if (cur == focusHwnd || cur == targetRoot) return seenCand;
+        if (cur == cand) seenCand = true;
     }
     return false;
 }
@@ -1263,6 +1336,8 @@ inline void demote_occluding_topmost_above_target(
     if (!focusHwnd || !IsWindow(focusHwnd)) return;
     HWND targetRoot = GetAncestor(focusHwnd, GA_ROOT);
     if (!targetRoot) targetRoot = focusHwnd;
+    if (!is_hwnd_on_current_thread_desktop(targetRoot)) return;
+    if (is_hwnd_security_or_lock_ui(targetRoot)) return;
     HWND ultimateOwner = targetRoot;
     for (int d = 0; d < 8 && ultimateOwner; ++d) {
         HWND ow = GetWindow(ultimateOwner, GW_OWNER);
@@ -1286,9 +1361,13 @@ inline void demote_occluding_topmost_above_target(
 
     const bool targetIsTopmost = ((GetWindowLongPtrW(targetRoot, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
     std::vector<HWND> occluders;
+    bool foundTargetInZWalk = false;
     int steps = 0;
-    for (HWND cur = GetTopWindow(nullptr); cur && steps < 256; cur = GetWindow(cur, GW_HWNDNEXT), ++steps) {
-        if (cur == focusHwnd || cur == targetRoot) break;
+    for (HWND cur = GetTopWindow(nullptr); cur && steps < 512; cur = GetWindow(cur, GW_HWNDNEXT), ++steps) {
+        if (cur == focusHwnd || cur == targetRoot) {
+            foundTargetInZWalk = true;
+            break;
+        }
         if (is_non_occluding_system_or_overlay_hwnd(cur)) continue;
         if (does_hwnd_belong_to_focus_root(cur, targetRoot)) continue;
         if (ultimateOwner != targetRoot && does_hwnd_belong_to_focus_root(cur, ultimateOwner)) continue;
@@ -1296,6 +1375,9 @@ inline void demote_occluding_topmost_above_target(
         RECT inter{};
         if (!IntersectRect(&inter, &curRc, &protectRc)) continue;
         occluders.push_back(cur);
+    }
+    if (!foundTargetInZWalk) {
+        return;
     }
 
     auto isProtected = [&](HWND hw) -> bool {
@@ -1469,9 +1551,18 @@ private:
                     }
                 } else if (req.cmd == 2 && req.hwndVal != 0) {
                     HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwndVal));
-                    if (IsWindow(hw)) {
+                    const bool secureOrLocked = !is_default_interactive_desktop_name(curDesk) ||
+                                                is_lock_cover_active_on_current_thread_desktop();
+                    if (secureOrLocked) {
+                        if (HostLogger::instance().should_log_throttled("sys_focus_blocked_secure", 2000)) {
+                            DESK2XR_LOG_INFO("[sys_bridge] Blocked focus cmd=2 for hwnd=0x%llX during secure/lock desktop (desk=%s)",
+                                             static_cast<unsigned long long>(req.hwndVal),
+                                             wide_to_utf8(curDesk).c_str());
+                        }
+                    } else if (IsWindow(hw) && is_hwnd_on_current_thread_desktop(hw) && !is_hwnd_security_or_lock_ui(hw)) {
                         HWND targetRoot = GetAncestor(hw, GA_ROOT);
                         if (!targetRoot) targetRoot = hw;
+                        if (!is_hwnd_security_or_lock_ui(targetRoot)) {
                         HWND ultimateOwner = targetRoot;
                         for (int d = 0; d < 8 && ultimateOwner; ++d) {
                             HWND ow = GetWindow(ultimateOwner, GW_OWNER);
@@ -1533,10 +1624,17 @@ private:
                         demote_occluding_topmost_above_target(hw, /*minimizeStubbornPostRaise=*/true, &protectedHwnds);
                         curFg = GetForegroundWindow();
                         okAck = (curFg == hw) || (GetAncestor(curFg, GA_ROOT) == hw);
+                        }
                     }
                 } else if (req.cmd == 5 && req.hwndVal != 0) {
                     HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwndVal));
-                    if (IsWindow(hw)) {
+                    if (!is_default_interactive_desktop_name(curDesk)) {
+                        if (HostLogger::instance().should_log_throttled("sys_swp_blocked_nondefault", 2000)) {
+                            DESK2XR_LOG_INFO("[sys_bridge] Blocked SetWindowPos cmd=5 for hwnd=0x%llX on non-Default desktop (desk=%s)",
+                                             static_cast<unsigned long long>(req.hwndVal),
+                                             wide_to_utf8(curDesk).c_str());
+                        }
+                    } else if (IsWindow(hw) && is_hwnd_on_current_thread_desktop(hw) && !is_hwnd_security_or_lock_ui(hw)) {
                         const UINT safeMask = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | SWP_SHOWWINDOW;
                         UINT flags = (static_cast<UINT>(req.reserved) & safeMask) | SWP_NOACTIVATE;
                         HWND insertAfter = nullptr;
@@ -1551,7 +1649,9 @@ private:
                                 uint64_t iaVal = 0;
                                 std::memcpy(&iaVal, &req.inputs[2].mi.dx, sizeof(uint64_t));
                                 HWND cand = reinterpret_cast<HWND>(static_cast<uintptr_t>(iaVal));
-                                if (cand && IsWindow(cand)) {
+                                if (cand && IsWindow(cand) &&
+                                    is_hwnd_on_current_thread_desktop(cand) &&
+                                    !is_hwnd_security_or_lock_ui(cand)) {
                                     insertAfter = cand;
                                     hasValidZ = true;
                                 }
