@@ -148,16 +148,30 @@ internal suspend fun LauncherActivity.ensureAppsModeDisplayIsolationSuspend(
             val defPreset = MonitorControlPrefs.getDefaultVirtualPreset(this)
             val prevVirtualIds = lastMonitors.filter { it.isVirtual }.map { it.id }.toSet()
             val hadVirtualBefore = prevVirtualIds.isNotEmpty() || st.virtualCount > 0
-            val newSt = withContext(Dispatchers.IO) {
-                Desk2XRProtocol.setDisplayMode(
-                    ip, port, token,
-                    arOnly = true,
-                    virtualCount = maxOf(1, st.virtualCount),
-                    width = defPreset.width,
-                    height = defPreset.height,
-                    hz = defPreset.hz,
-                    dpi = defPreset.dpi,
-                )
+            val newSt = try {
+                withContext(Dispatchers.IO) {
+                    Desk2XRProtocol.setDisplayMode(
+                        ip, port, token,
+                        arOnly = true,
+                        virtualCount = maxOf(1, st.virtualCount),
+                        width = defPreset.width,
+                        height = defPreset.height,
+                        hz = defPreset.hz,
+                        dpi = defPreset.dpi,
+                    )
+                }
+            } catch (e: Exception) {
+                val lowMsg = e.message?.lowercase().orEmpty()
+                if (lowMsg.contains("secure_desktop") || lowMsg.contains("_failed_5")) {
+                    throw e
+                }
+                if (!st.physicalBlackout && st.physicalActiveCount > 0 && hostKey !in explicitPhysicalLitHosts) {
+                    val blkSt = runCatching {
+                        withContext(Dispatchers.IO) { Desk2XRProtocol.setPhysicalBlackout(ip, port, token, true) }
+                    }.getOrNull()
+                    return ((blkSt ?: st) to null)
+                }
+                return (st to null)
             }
             if (!AudioBridge.isSpeakerOn(hostKey)) {
                 prefs.edit()
@@ -183,7 +197,7 @@ internal suspend fun LauncherActivity.ensureAppsModeDisplayIsolationSuspend(
         }
         return (st to null)
     } else {
-        if (!st.physicalBlackout && st.physicalActiveCount > 0) {
+        if (!st.physicalBlackout && st.physicalActiveCount > 0 && hostKey !in explicitPhysicalLitHosts) {
             val blkSt = runCatching {
                 withContext(Dispatchers.IO) { Desk2XRProtocol.setPhysicalBlackout(ip, port, token, true) }
             }.getOrNull()
@@ -661,6 +675,14 @@ internal fun LauncherActivity.notifyLauncherHostSecureDesktopState(
         fromLivePush = fromLivePush,
         forceReopen = forceReopen,
     )
+    if (secureActive) {
+        if (resolveStageModeForHost(hKey) == "apps" ||
+            lastDisplayState?.arOnlyMode == true ||
+            lastDisplayState?.physicalBlackout == true
+        ) {
+            pendingPostUnlockSetupHosts.add(hKey)
+        }
+    }
     if (secureChanged || stageMode == "apps" || forceReopen) {
         refreshToggleStates()
     }

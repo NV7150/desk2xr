@@ -1,6 +1,8 @@
 import Foundation
 import CoreGraphics
 import ApplicationServices
+import Carbon
+import IOKit.pwr_mgt
 
 final class InputInjector: @unchecked Sendable {
     private static let touchSlopPt: CGFloat = 14.0
@@ -30,27 +32,294 @@ final class InputInjector: @unchecked Sendable {
     private var modifierFlags: CGEventFlags = []
     private var jisKanaToggleState = false
 
+    private static let asciiMapLock = NSLock()
+    private static var cachedAsciiKeyMap: [UInt16: (keyCode: CGKeyCode, shift: Bool)]?
+    private static var observerRegistered = false
+    private static var asciiMapWarming = false
+
+    private static let userActivityLock = NSLock()
+    private static var userActivityAssertionId: IOPMAssertionID = 0
+    private static var lastUserActivityDeclareNs: UInt64 = 0
+    private static let userActivityQueue = DispatchQueue(label: "com.desk2xr.useractivity", qos: .userInitiated)
+
+    @discardableResult
+    static func declareUserActivitySync(minIntervalMs: UInt64 = 0) -> Bool {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        userActivityLock.lock()
+        if minIntervalMs > 0 && lastUserActivityDeclareNs != 0 {
+            let elapsedMs = nowNs >= lastUserActivityDeclareNs ? (nowNs - lastUserActivityDeclareNs) / 1_000_000 : 0
+            if elapsedMs < minIntervalMs {
+                userActivityLock.unlock()
+                return false
+            }
+        }
+        lastUserActivityDeclareNs = nowNs
+        var aid = userActivityAssertionId
+        userActivityLock.unlock()
+
+        let rc = IOPMAssertionDeclareUserActivity(
+            "Desk2XR Remote User Input" as CFString,
+            kIOPMUserActiveLocal,
+            &aid
+        )
+        guard rc == kIOReturnSuccess else {
+            return false
+        }
+        userActivityLock.lock()
+        userActivityAssertionId = aid
+        userActivityLock.unlock()
+        return true
+    }
+
+    static func declareUserActivityAsync(minIntervalMs: UInt64 = 2_000) {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        userActivityLock.lock()
+        if minIntervalMs > 0 && lastUserActivityDeclareNs != 0 {
+            let elapsedMs = nowNs >= lastUserActivityDeclareNs ? (nowNs - lastUserActivityDeclareNs) / 1_000_000 : 0
+            if elapsedMs < minIntervalMs {
+                userActivityLock.unlock()
+                return
+            }
+        }
+        userActivityLock.unlock()
+        userActivityQueue.async {
+            _ = declareUserActivitySync(minIntervalMs: minIntervalMs)
+        }
+    }
+
+    private static let staticUsAnsiMap: [UInt16: (keyCode: CGKeyCode, shift: Bool)] = [
+        0x20: (0x31, false), // ' '
+        0x21: (0x12, true),  // '!'
+        0x22: (0x27, true),  // '"'
+        0x23: (0x14, true),  // '#'
+        0x24: (0x15, true),  // '$'
+        0x25: (0x17, true),  // '%'
+        0x26: (0x1A, true),  // '&'
+        0x27: (0x27, false), // '\''
+        0x28: (0x19, true),  // '('
+        0x29: (0x1D, true),  // ')'
+        0x2A: (0x1C, true),  // '*'
+        0x2B: (0x18, true),  // '+'
+        0x2C: (0x2B, false), // ','
+        0x2D: (0x1B, false), // '-'
+        0x2E: (0x2F, false), // '.'
+        0x2F: (0x2C, false), // '/'
+        0x30: (0x1D, false), // '0'
+        0x31: (0x12, false), // '1'
+        0x32: (0x13, false), // '2'
+        0x33: (0x14, false), // '3'
+        0x34: (0x15, false), // '4'
+        0x35: (0x17, false), // '5'
+        0x36: (0x16, false), // '6'
+        0x37: (0x1A, false), // '7'
+        0x38: (0x1C, false), // '8'
+        0x39: (0x19, false), // '9'
+        0x3A: (0x29, true),  // ':'
+        0x3B: (0x29, false), // ';'
+        0x3C: (0x2B, true),  // '<'
+        0x3D: (0x18, false), // '='
+        0x3E: (0x2F, true),  // '>'
+        0x3F: (0x2C, true),  // '?'
+        0x40: (0x13, true),  // '@'
+        0x41: (0x00, true),  // 'A'
+        0x42: (0x0B, true),  // 'B'
+        0x43: (0x08, true),  // 'C'
+        0x44: (0x02, true),  // 'D'
+        0x45: (0x0E, true),  // 'E'
+        0x46: (0x03, true),  // 'F'
+        0x47: (0x05, true),  // 'G'
+        0x48: (0x04, true),  // 'H'
+        0x49: (0x22, true),  // 'I'
+        0x4A: (0x26, true),  // 'J'
+        0x4B: (0x28, true),  // 'K'
+        0x4C: (0x25, true),  // 'L'
+        0x4D: (0x2E, true),  // 'M'
+        0x4E: (0x2D, true),  // 'N'
+        0x4F: (0x1F, true),  // 'O'
+        0x50: (0x23, true),  // 'P'
+        0x51: (0x0C, true),  // 'Q'
+        0x52: (0x0F, true),  // 'R'
+        0x53: (0x01, true),  // 'S'
+        0x54: (0x11, true),  // 'T'
+        0x55: (0x20, true),  // 'U'
+        0x56: (0x09, true),  // 'V'
+        0x57: (0x0D, true),  // 'W'
+        0x58: (0x07, true),  // 'X'
+        0x59: (0x10, true),  // 'Y'
+        0x5A: (0x06, true),  // 'Z'
+        0x5B: (0x21, false), // '['
+        0x5C: (0x2A, false), // '\\'
+        0x5D: (0x1E, false), // ']'
+        0x5E: (0x16, true),  // '^'
+        0x5F: (0x1B, true),  // '_'
+        0x60: (0x32, false), // '`'
+        0x61: (0x00, false), // 'a'
+        0x62: (0x0B, false), // 'b'
+        0x63: (0x08, false), // 'c'
+        0x64: (0x02, false), // 'd'
+        0x65: (0x0E, false), // 'e'
+        0x66: (0x03, false), // 'f'
+        0x67: (0x05, false), // 'g'
+        0x68: (0x04, false), // 'h'
+        0x69: (0x22, false), // 'i'
+        0x6A: (0x26, false), // 'j'
+        0x6B: (0x28, false), // 'k'
+        0x6C: (0x25, false), // 'l'
+        0x6D: (0x2E, false), // 'm'
+        0x6E: (0x2D, false), // 'n'
+        0x6F: (0x1F, false), // 'o'
+        0x70: (0x23, false), // 'p'
+        0x71: (0x0C, false), // 'q'
+        0x72: (0x0F, false), // 'r'
+        0x73: (0x01, false), // 's'
+        0x74: (0x11, false), // 't'
+        0x75: (0x20, false), // 'u'
+        0x76: (0x09, false), // 'v'
+        0x77: (0x0D, false), // 'w'
+        0x78: (0x07, false), // 'x'
+        0x79: (0x10, false), // 'y'
+        0x7A: (0x06, false), // 'z'
+        0x7B: (0x21, true),  // '{'
+        0x7C: (0x2A, true),  // '|'
+        0x7D: (0x1E, true),  // '}'
+        0x7E: (0x32, true),  // '~'
+    ]
+
+    init() {
+        Self.warmAsciiKeyMapAsync()
+    }
+
+    private static func registerInputSourceObserverOnMain() {
+        asciiMapLock.lock()
+        let already = observerRegistered
+        observerRegistered = true
+        asciiMapLock.unlock()
+        guard !already else { return }
+        let name = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
+        DistributedNotificationCenter.default().addObserver(
+            forName: name,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Self.rebuildAsciiKeyMapOnMain()
+        }
+    }
+
+    private static func rebuildAsciiKeyMapOnMain() {
+        var map: [UInt16: (keyCode: CGKeyCode, shift: Bool)] = [:]
+        if let src = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+           let dataPtr = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) {
+            let cfData = Unmanaged<CFData>.fromOpaque(dataPtr).takeUnretainedValue()
+            if let bytes = CFDataGetBytePtr(cfData) {
+                let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+                let kbdType = UInt32(LMGetKbdType())
+                var keyCodes: [UInt16] = Array(0x00...0x32)
+                keyCodes.append(0x5D) // JIS Yen
+                keyCodes.append(0x5E) // JIS Underscore
+                for shift in [false, true] {
+                    let modState: UInt32 = shift ? UInt32((shiftKey >> 8) & 0xFF) : 0
+                    for kc in keyCodes {
+                        var deadKeyState: UInt32 = 0
+                        var chars = [UniChar](repeating: 0, count: 4)
+                        var len = 0
+                        let err = UCKeyTranslate(
+                            layout,
+                            kc,
+                            UInt16(kUCKeyActionDown),
+                            modState,
+                            kbdType,
+                            OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                            &deadKeyState,
+                            4,
+                            &len,
+                            &chars
+                        )
+                        if err == noErr && len == 1 {
+                            let u = chars[0]
+                            if u >= 0x20 && u <= 0x7E && map[u] == nil {
+                                map[u] = (CGKeyCode(kc), shift)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        var merged = staticUsAnsiMap
+        for (u, entry) in map {
+            merged[u] = entry
+        }
+        asciiMapLock.lock()
+        cachedAsciiKeyMap = merged
+        asciiMapWarming = false
+        asciiMapLock.unlock()
+    }
+
+    static func warmAsciiKeyMapAsync() {
+        if Thread.isMainThread {
+            registerInputSourceObserverOnMain()
+            rebuildAsciiKeyMapOnMain()
+            return
+        }
+        asciiMapLock.lock()
+        let shouldDispatch = !asciiMapWarming
+        if shouldDispatch { asciiMapWarming = true }
+        asciiMapLock.unlock()
+        guard shouldDispatch else { return }
+        DispatchQueue.main.async {
+            registerInputSourceObserverOnMain()
+            rebuildAsciiKeyMapOnMain()
+        }
+    }
+
+    static func lookupAsciiKey(_ unit: UInt16) -> (keyCode: CGKeyCode, shift: Bool)? {
+        guard unit >= 0x20 && unit <= 0x7E else { return nil }
+        asciiMapLock.lock()
+        let cached = cachedAsciiKeyMap
+        asciiMapLock.unlock()
+        if let cached = cached {
+            return cached[unit] ?? staticUsAnsiMap[unit]
+        }
+        if Thread.isMainThread {
+            registerInputSourceObserverOnMain()
+            rebuildAsciiKeyMapOnMain()
+            asciiMapLock.lock()
+            let rebuilt = cachedAsciiKeyMap
+            asciiMapLock.unlock()
+            return rebuilt?[unit] ?? staticUsAnsiMap[unit]
+        }
+        warmAsciiKeyMapAsync()
+        return staticUsAnsiMap[unit]
+    }
+
     func handlePacket(_ pkt: KdiPacket, displayBounds: CGRect, onRequestIdr: () -> Void) {
         switch pkt.cmd {
         case KdiCmd.requestIdr:
             onRequestIdr()
         case KdiCmd.mouseMove:
+            Self.declareUserActivityAsync(minIntervalMs: 2_000)
             injectMouseMove(normX: pkt.normX, normY: pkt.normY, bounds: displayBounds)
         case KdiCmd.mouseDown:
+            Self.declareUserActivityAsync(minIntervalMs: 2_000)
             injectMouseButton(button: pkt.buttonOrDelta, isDown: true, normX: pkt.normX, normY: pkt.normY, bounds: displayBounds)
         case KdiCmd.mouseUp:
+            Self.declareUserActivityAsync(minIntervalMs: 2_000)
             injectMouseButton(button: pkt.buttonOrDelta, isDown: false, normX: pkt.normX, normY: pkt.normY, bounds: displayBounds)
         case KdiCmd.mouseWheel:
+            Self.declareUserActivityAsync(minIntervalMs: 2_000)
             injectWheel(delta: Int32(pkt.buttonOrDelta), horizontal: false, normX: pkt.normX, normY: pkt.normY, bounds: displayBounds)
         case KdiCmd.mouseHWheel:
+            Self.declareUserActivityAsync(minIntervalMs: 2_000)
             injectWheel(delta: Int32(pkt.buttonOrDelta), horizontal: true, normX: pkt.normX, normY: pkt.normY, bounds: displayBounds)
         case KdiCmd.touchDown:
+            Self.declareUserActivityAsync(minIntervalMs: 2_000)
             let touchSlot = Int(UInt16(bitPattern: pkt.buttonOrDelta) & 0xFF)
             handleTouchDown(slot: touchSlot, normX: pkt.normX, normY: pkt.normY, bounds: displayBounds)
         case KdiCmd.touchMove:
+            Self.declareUserActivityAsync(minIntervalMs: 2_000)
             let touchSlot = Int(UInt16(bitPattern: pkt.buttonOrDelta) & 0xFF)
             handleTouchMove(slot: touchSlot, normX: pkt.normX, normY: pkt.normY, bounds: displayBounds)
         case KdiCmd.touchUp:
+            Self.declareUserActivityAsync(minIntervalMs: 2_000)
             let touchSlot = Int(UInt16(bitPattern: pkt.buttonOrDelta) & 0xFF)
             handleTouchEnd(slot: touchSlot, normX: pkt.normX, normY: pkt.normY, bounds: displayBounds, canceled: false)
         case KdiCmd.touchCancel:
@@ -58,6 +327,7 @@ final class InputInjector: @unchecked Sendable {
             let touchSlot = cancelAll ? 0 : Int(UInt16(bitPattern: pkt.buttonOrDelta) & 0xFF)
             handleTouchEnd(slot: touchSlot, normX: pkt.normX, normY: pkt.normY, bounds: displayBounds, canceled: true)
         case KdiCmd.keyEvent:
+            Self.declareUserActivityAsync(minIntervalMs: 2_000)
             let raw = UInt16(bitPattern: pkt.buttonOrDelta)
             let vk = raw & 0xFF
             let isDown = (raw & 0x0100) != 0
@@ -66,6 +336,7 @@ final class InputInjector: @unchecked Sendable {
                 : 0
             injectKeyEvent(vk: vk, scanCode: sc, isDown: isDown)
         case KdiCmd.unicodeChar:
+            Self.declareUserActivityAsync(minIntervalMs: 2_000)
             let unit = UInt16(bitPattern: pkt.buttonOrDelta)
             injectUnicodeUnit(unit)
         case KdiCmd.windowFocus:
@@ -109,6 +380,7 @@ final class InputInjector: @unchecked Sendable {
     }
 
     func injectMouseMove(normX: Float, normY: Float, bounds: CGRect) {
+        Self.declareUserActivityAsync(minIntervalMs: 2_000)
         let pt = pointForNorm(normX: normX, normY: normY, bounds: bounds)
         lock.lock()
         let eventType: CGEventType
@@ -334,6 +606,12 @@ final class InputInjector: @unchecked Sendable {
 
         guard let keyCode = Self.mapWindowsVkToMacKeyCode(vk, scanCode: scanCode) else { return }
 
+        if isDown && keyCode == 0x24 && DisplayManager.shared.isScreenLocked() {
+            if Self.declareUserActivitySync(minIntervalMs: 400) {
+                usleep(30_000)
+            }
+        }
+
         lock.lock()
         switch vk {
         case 0x10, 0xA0, 0xA1: // Shift
@@ -356,8 +634,60 @@ final class InputInjector: @unchecked Sendable {
         }
     }
 
+    private func injectVirtualKeyTap(_ keyCode: CGKeyCode, shift: Bool) {
+        let keyFlags: CGEventFlags = shift ? .maskShift : []
+        if shift, let shiftDown = CGEvent(keyboardEventSource: nil, virtualKey: 0x38, keyDown: true) {
+            shiftDown.type = .flagsChanged
+            shiftDown.flags = .maskShift
+            shiftDown.post(tap: .cghidEventTap)
+            usleep(4_000)
+        }
+        if let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true) {
+            down.flags = keyFlags
+            down.post(tap: .cghidEventTap)
+        }
+        usleep(4_000)
+        if let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
+            up.flags = keyFlags
+            up.post(tap: .cghidEventTap)
+        }
+        if shift, let shiftUp = CGEvent(keyboardEventSource: nil, virtualKey: 0x38, keyDown: false) {
+            usleep(4_000)
+            shiftUp.type = .flagsChanged
+            shiftUp.flags = []
+            shiftUp.post(tap: .cghidEventTap)
+        }
+    }
+
     private func injectUnicodeUnit(_ unit: UInt16) {
         guard unit != 0 else { return }
+        switch unit {
+        case 0x0A, 0x0D:
+            if DisplayManager.shared.isScreenLocked() {
+                if Self.declareUserActivitySync(minIntervalMs: 400) {
+                    usleep(30_000)
+                }
+            }
+            injectVirtualKeyTap(0x24, shift: false)
+            return
+        case 0x09:
+            injectVirtualKeyTap(0x30, shift: false)
+            return
+        case 0x08:
+            injectVirtualKeyTap(0x33, shift: false)
+            return
+        default:
+            break
+        }
+        if unit >= 0x20 && unit <= 0x7E && (DisplayManager.shared.isScreenLocked() || IsSecureEventInputEnabled()) {
+            if DisplayManager.shared.isScreenLocked() {
+                Self.declareUserActivityAsync(minIntervalMs: 1_000)
+            }
+            if let mapped = Self.lookupAsciiKey(unit) {
+                injectVirtualKeyTap(mapped.keyCode, shift: mapped.shift)
+                return
+            }
+        }
         var ch: UniChar = unit
         if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true) {
             down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &ch)

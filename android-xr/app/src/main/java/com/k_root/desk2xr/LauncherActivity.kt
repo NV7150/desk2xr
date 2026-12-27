@@ -216,6 +216,10 @@ open class LauncherActivity : AppCompatActivity() {
     internal val autoKbRestoringKeys = HashSet<String>()
     internal var isCurrentHostConnected = false
     internal var connectHostGeneration: Long = 0L
+    internal var connectingHostKey: String = ""
+    internal var needsAppsIsolationCheckOnResume: Boolean = false
+    internal var appsIsolationRecheckInFlightHostKey: String = ""
+    internal var lastAppsIsolationAttemptMs: Long = 0L
     internal var isInitialHostSearching = true
     internal val tabOrderKeys = ArrayList<String>()
     internal val activatedSessionHostKeys = LinkedHashSet<String>()
@@ -706,8 +710,12 @@ open class LauncherActivity : AppCompatActivity() {
         if (::initialSetupOverlay.isInitialized && initialSetupOverlay.visibility == View.VISIBLE) {
             initialSetupOverlay.refreshState(advanceIfPageCompleted = false)
         }
-        if (currentHost != null && !isManuallyDisconnectedStandby && System.currentTimeMillis() - lastSourcesSyncMs > 2500L) {
-            syncSourcesQuietly()
+        val wantResumeAppsCheck = needsAppsIsolationCheckOnResume
+        needsAppsIsolationCheckOnResume = false
+        if (currentHost != null && !isManuallyDisconnectedStandby && connectingHostKey.isEmpty() &&
+            (wantResumeAppsCheck || System.currentTimeMillis() - lastSourcesSyncMs > 2500L)
+        ) {
+            syncSourcesQuietly(ensureAppsIsolation = wantResumeAppsCheck)
         }
         refreshOnlineHostsQuietly(includeSubnetSweep = false)
         if (isAppSettingsOpen) {
@@ -782,6 +790,19 @@ open class LauncherActivity : AppCompatActivity() {
                 }
                 false
             }
+            setOnEditorActionListener { _, actionId, event ->
+                val isSubmitAction = actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE ||
+                    actionId == android.view.inputmethod.EditorInfo.IME_ACTION_GO ||
+                    actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND ||
+                    actionId == android.view.inputmethod.EditorInfo.IME_ACTION_NEXT ||
+                    actionId == android.view.inputmethod.EditorInfo.IME_ACTION_UNSPECIFIED
+                if (!isSubmitAction) return@setOnEditorActionListener false
+                val cur = proxySoftKbTarget
+                if (cur != null && cur.isAlive && (event == null || event.action == KeyEvent.ACTION_DOWN)) {
+                    cur.handleProxySoftKeyboardEnter()
+                }
+                true
+            }
             addTextChangedListener(object : android.text.TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -809,6 +830,11 @@ open class LauncherActivity : AppCompatActivity() {
             proxySoftKbEditText = it
             outer.addView(it)
         }
+        applySoftKeyboardInputType(
+            editText = edit,
+            isSecureContext = target.isSecureSoftKeyboardContext(),
+            setResetting = { isResettingProxyIme = it },
+        )
         isResettingProxyIme = true
         edit.setText(" ")
         edit.setSelection(1)
@@ -847,6 +873,7 @@ open class LauncherActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         isActivityVisible = false
+        needsAppsIsolationCheckOnResume = true
         telemetryRefreshHandler.removeCallbacks(telemetryRefreshRunnable)
         StreamWindowRegistry.setLauncherStarted(false, this)
         if (::embeddedTaskbarDock.isInitialized) {

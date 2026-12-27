@@ -90,6 +90,20 @@ class FullSpaceImeAnchorActivity : Activity() {
                 }
                 false
             }
+            setOnEditorActionListener { _, actionId, event ->
+                val isSubmitAction = actionId == EditorInfo.IME_ACTION_DONE ||
+                    actionId == EditorInfo.IME_ACTION_GO ||
+                    actionId == EditorInfo.IME_ACTION_SEND ||
+                    actionId == EditorInfo.IME_ACTION_NEXT ||
+                    actionId == EditorInfo.IME_ACTION_UNSPECIFIED
+                if (!isSubmitAction) return@setOnEditorActionListener false
+                val cur = targetRef?.get()
+                if (cur != null && cur.isAlive && (event == null || event.action == KeyEvent.ACTION_DOWN)) {
+                    updateComposingPill("")
+                    cur.handleProxySoftKeyboardEnter()
+                }
+                true
+            }
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -111,7 +125,7 @@ class FullSpaceImeAnchorActivity : Activity() {
                             }
                         },
                         onComposingChanged = { comp ->
-                            updateComposingPill(comp)
+                            updateComposingPill(if (cur?.isSecureSoftKeyboardContext() == true) "" else comp)
                         },
                     )
                 }
@@ -276,6 +290,11 @@ class FullSpaceImeAnchorActivity : Activity() {
         pendingLabel = target.srcLabel.ifEmpty { target.srcId.ifEmpty { "PC" } }
         updateComposingPill("")
         val edit = imeEdit ?: return
+        applySoftKeyboardInputType(
+            editText = edit,
+            isSecureContext = target.isSecureSoftKeyboardContext(),
+            setResetting = { isResetting = it },
+        )
         isResetting = true
         edit.setText(" ")
         edit.setSelection(1)

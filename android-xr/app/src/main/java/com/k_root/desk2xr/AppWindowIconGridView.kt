@@ -640,14 +640,43 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         prewarmVisibleWindowThumbnails()
     }
 
+    private fun normalizeAppMatchKey(raw: String): String =
+        raw.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+
     private fun buildGroupedEntries(
         windows: List<WindowItem>,
         appTaskbarItems: List<ShellTaskbarItem>,
         secureDesktopActive: Boolean,
     ): List<AppGroupEntry> {
+        val dedupedTaskbarItems = ArrayList<ShellTaskbarItem>(appTaskbarItems.size)
+        val tbIndexByAppId = HashMap<String, Int>()
+        for (tb in appTaskbarItems) {
+            val idKey = tb.appId.trim().lowercase(Locale.ROOT)
+            if (idKey.isEmpty()) {
+                dedupedTaskbarItems.add(tb)
+                continue
+            }
+            val existingIdx = tbIndexByAppId[idKey]
+            if (existingIdx == null) {
+                tbIndexByAppId[idKey] = dedupedTaskbarItems.size
+                dedupedTaskbarItems.add(tb)
+            } else {
+                val prev = dedupedTaskbarItems[existingIdx]
+                val mergedIds = LinkedHashSet<String>(prev.windowIds.size + tb.windowIds.size)
+                mergedIds.addAll(prev.windowIds)
+                mergedIds.addAll(tb.windowIds)
+                dedupedTaskbarItems[existingIdx] = prev.copy(
+                    name = prev.name.ifBlank { tb.name },
+                    running = prev.running || tb.running,
+                    pinned = prev.pinned || tb.pinned,
+                    windowIds = mergedIds.toList(),
+                )
+            }
+        }
+
         val windowsById = windows.associateBy { it.id }
         val consumedWinIds = HashSet<String>()
-        val entries = ArrayList<AppGroupEntry>(appTaskbarItems.size + windows.size + if (secureDesktopActive) 1 else 0)
+        val entries = ArrayList<AppGroupEntry>(dedupedTaskbarItems.size + windows.size + if (secureDesktopActive) 1 else 0)
 
         if (secureDesktopActive) {
             entries.add(
@@ -661,7 +690,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
             )
         }
 
-        for (tb in appTaskbarItems) {
+        for (tb in dedupedTaskbarItems) {
             val matched = tb.windowIds.mapNotNull { wid ->
                 windowsById[wid]?.takeIf { consumedWinIds.add(wid) }
             }
@@ -695,10 +724,33 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
             unmatchedByGroup.getOrPut(gKey) { ArrayList() }.add(w)
         }
         for ((gKey, wins) in unmatchedByGroup) {
+            val winLabel = deriveAppDisplayName(wins[0])
+            val winKey = normalizeAppMatchKey(winLabel)
+            val winTitleKey = normalizeAppMatchKey(wins[0].title)
+            var matchedEntryIdx = -1
+            var matchCount = 0
+            for (i in entries.indices) {
+                val e = entries[i]
+                val tb = e.taskbarItem ?: continue
+                if (e.isSecureDesktop || e.windows.isNotEmpty() || !tb.running) continue
+                val tbLabelKey = normalizeAppMatchKey(e.displayLabel)
+                val tbNameKey = normalizeAppMatchKey(tb.name)
+                val isMatch = (winKey.length >= 2 && (tbLabelKey == winKey || tbNameKey == winKey)) ||
+                    (tbNameKey.length >= 2 && winTitleKey == tbNameKey)
+                if (isMatch) {
+                    matchedEntryIdx = i
+                    matchCount++
+                    if (matchCount > 1) break
+                }
+            }
+            if (matchCount == 1 && matchedEntryIdx >= 0) {
+                entries[matchedEntryIdx] = entries[matchedEntryIdx].copy(windows = wins)
+                continue
+            }
             entries.add(
                 AppGroupEntry(
                     groupKey = gKey,
-                    displayLabel = deriveAppDisplayName(wins[0]),
+                    displayLabel = winLabel,
                     taskbarItem = null,
                     windows = wins,
                 )

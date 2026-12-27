@@ -313,6 +313,10 @@ class StreamPanelSession(
     internal var lastUserDragW = 0
     internal var lastUserDragH = 0
     internal var pendingSnapToUserArea = false
+    internal var fullSpaceUserResizeInProgress = false
+    internal var pendingFullSpaceResizeW = 0
+    internal var pendingFullSpaceResizeH = 0
+    internal var pendingUserResizeAfterFirstFrame = false
     internal val aspectAdaptInFlight = AtomicBoolean(false)
     internal val aspectAdaptRunnable = Runnable { performDebouncedAspectAdapt() }
 
@@ -633,7 +637,7 @@ class StreamPanelSession(
             suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
             mainHandler.postDelayed({ StreamWindowRegistry.purgeZombieTasks(hostActivity) }, 1200)
         } else {
-            suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1800L
+            suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 600L
             setGroupPlacementVisualMode(FullSpaceSessionController.isGroupPlacementActiveForUri(streamUriStr))
         }
         if ((isEphemeralFlyoutStream || isEphemeralSecureStream) && netThread == null && !stopFlag.get()) {
@@ -1698,18 +1702,28 @@ class StreamPanelSession(
         enqueueKdi(Desk2XRProtocol.CMD_REQUEST_IDR, 0, 0f, 0f)
     }
 
+    fun isSecureSoftKeyboardContext(): Boolean =
+        isEphemeralSecureStream || srcType == "secure" || secureDesktopActiveState.get()
+
     fun handleProxySoftKeyboardText(text: String) {
         if (text.isEmpty() || !touchInputEnabled || isSettingsOverlayVisible()) return
-        if (text.length >= 2 || text.any { it.code > 0x7F }) {
+        val isPureAscii = text.all { it == '\n' || it == '\t' || it.code in 0x20..0x7E }
+        val preferKeystream = isSecureSoftKeyboardContext() && isPureAscii
+        if (!preferKeystream && (text.length >= 2 || text.any { it.code > 0x7F })) {
             sendAtomicTextToHost(text)
         } else {
             for (i in text.indices) {
                 val ch = text[i]
-                if (ch == '\n') {
-                    sendVkEvent(0x0D, true, false)
-                    sendVkEvent(0x0D, false, false)
-                } else {
-                    enqueueKdi(Desk2XRProtocol.CMD_UNICODE_CHAR, ch.code.toShort(), 0f, 0f)
+                when (ch) {
+                    '\n' -> {
+                        sendVkEvent(0x0D, true, false)
+                        sendVkEvent(0x0D, false, false)
+                    }
+                    '\t' -> {
+                        sendVkEvent(0x09, true, false)
+                        sendVkEvent(0x09, false, false)
+                    }
+                    else -> enqueueKdi(Desk2XRProtocol.CMD_UNICODE_CHAR, ch.code.toShort(), 0f, 0f)
                 }
             }
         }
@@ -1878,6 +1892,11 @@ class StreamPanelSession(
             if (!::imeCatcher.isInitialized) return@post
 
             val switchRes = PcKeyboardBridge.ensureNativeVisualImeSelectedWithInfo(hostActivity)
+            applySoftKeyboardInputType(
+                editText = imeCatcher,
+                isSecureContext = isSecureSoftKeyboardContext(),
+                setResetting = { isResettingIme = it },
+            )
             imeCatcher.requestFocus()
             val delayMs = if (switchRes.switchedNow) 220L else 60L
 
@@ -2372,6 +2391,20 @@ class StreamPanelSession(
                 }
                 false
             }
+            setOnEditorActionListener { _, actionId, event ->
+                val isSubmitAction = actionId == EditorInfo.IME_ACTION_DONE ||
+                    actionId == EditorInfo.IME_ACTION_GO ||
+                    actionId == EditorInfo.IME_ACTION_SEND ||
+                    actionId == EditorInfo.IME_ACTION_NEXT ||
+                    actionId == EditorInfo.IME_ACTION_UNSPECIFIED
+                if (!isSubmitAction) return@setOnEditorActionListener false
+                if (event == null || event.action == KeyEvent.ACTION_DOWN) {
+                    updateComposingPreview("")
+                    sendVkEvent(0x0D, true, false)
+                    sendVkEvent(0x0D, false, false)
+                }
+                true
+            }
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -2386,22 +2419,10 @@ class StreamPanelSession(
                             sendVkEvent(0x08, false, false)
                         },
                         onCommitText = { committed ->
-                            if (committed.length >= 2 || committed.any { it.code > 0x7F }) {
-                                sendAtomicTextToHost(committed)
-                            } else {
-                                for (i in committed.indices) {
-                                    val ch = committed[i]
-                                    if (ch == '\n') {
-                                        sendVkEvent(0x0D, true, false)
-                                        sendVkEvent(0x0D, false, false)
-                                    } else {
-                                        enqueueKdi(Desk2XRProtocol.CMD_UNICODE_CHAR, ch.code.toShort(), 0f, 0f)
-                                    }
-                                }
-                            }
+                            handleProxySoftKeyboardText(committed)
                         },
                         onComposingChanged = { comp ->
-                            updateComposingPreview(comp)
+                            updateComposingPreview(if (isSecureSoftKeyboardContext()) "" else comp)
                         },
                     )
                 }
@@ -3103,8 +3124,36 @@ class StreamPanelSession(
         return reqW to reqH
     }
 
+    internal fun onFullSpaceUserResizeStart() {
+        fullSpaceUserResizeInProgress = true
+        pendingFullSpaceResizeW = 0
+        pendingFullSpaceResizeH = 0
+        suppressAspectAdaptUntilMs = 0L
+        mainHandler.removeCallbacks(aspectAdaptRunnable)
+    }
+
+    internal fun onFullSpaceUserResizeEnd(targetPxW: Int, targetPxH: Int, aspectLockedNow: Boolean) {
+        fullSpaceUserResizeInProgress = false
+        suppressAspectAdaptUntilMs = 0L
+        if (aspectLockedNow || aspectRatioLocked) return
+        if (targetPxW >= 320 && targetPxH >= 240) {
+            pendingFullSpaceResizeW = targetPxW
+            pendingFullSpaceResizeH = targetPxH
+        }
+        val isVirtMon = (srcType == "monitor" && srcId.startsWith("VIRTUAL"))
+        val isAppWin = (srcType == "window" && windowResizableHint)
+        if (!isVirtMon && !isAppWin) return
+        if (codecWidth <= 0 || codecHeight <= 0) {
+            pendingUserResizeAfterFirstFrame = true
+            return
+        }
+        mainHandler.removeCallbacks(aspectAdaptRunnable)
+        mainHandler.postDelayed(aspectAdaptRunnable, if (isAppWin) 90L else 180L)
+    }
+
     internal fun scheduleAspectAdaptIfNeeded(nw: Int, nh: Int) {
         if (aspectRatioLocked) return
+        if (fullSpaceUserResizeInProgress) return
         val isVirtMon = (srcType == "monitor" && srcId.startsWith("VIRTUAL"))
         val isAppWin = (srcType == "window" && windowResizableHint)
         if (!isVirtMon && !isAppWin) return
@@ -3136,11 +3185,16 @@ class StreamPanelSession(
 
     internal fun performDebouncedAspectAdapt() {
         if (stopFlag.get() || aspectRatioLocked) return
+        if (fullSpaceUserResizeInProgress) return
         val isVirtMon = (srcType == "monitor" && srcId.startsWith("VIRTUAL"))
         val isAppWin = (srcType == "window" && windowResizableHint)
         if (!isVirtMon && !isAppWin) return
-        val nw = rootFrame.width
-        val nh = rootFrame.height
+        val fallbackW = pendingFullSpaceResizeW
+        val fallbackH = pendingFullSpaceResizeH
+        pendingFullSpaceResizeW = 0
+        pendingFullSpaceResizeH = 0
+        val nw = if (rootFrame.width >= 320) rootFrame.width else fallbackW
+        val nh = if (rootFrame.height >= 240) rootFrame.height else fallbackH
         if (nw < 320 || nh < 240 || codecWidth <= 0 || codecHeight <= 0) return
         val deckH = deckBarHeightForWidth(nw)
         val vidH = (nh - deckH).coerceAtLeast(160)
@@ -3153,15 +3207,21 @@ class StreamPanelSession(
             val ratioChanged = abs(ln(winRatio / vidRatio)) >= 0.02
             val sizeChanged = abs(reqWinW - codecWidth) >= 24 || abs(reqWinH - codecHeight) >= 24
             if (!ratioChanged && !sizeChanged) return
-            if (!aspectAdaptInFlight.compareAndSet(false, true)) return
+            if (!aspectAdaptInFlight.compareAndSet(false, true)) {
+                mainHandler.removeCallbacks(aspectAdaptRunnable)
+                mainHandler.postDelayed(aspectAdaptRunnable, 160L)
+                return
+            }
             lastUserDragW = nw
             lastUserDragH = nh
             lastXrInitiatedWindowResizeMs = SystemClock.uptimeMillis()
             pendingSnapToUserArea = false
 
+            android.util.Log.i("Desk2XR", "[AppResize] send [$srcId] panel=${nw}x${nh} vid=${nw}x${vidH} codec=${codecWidth}x${codecHeight} req=${reqWinW}x${reqWinH}")
             Thread {
                 try {
                     val res = Desk2XRProtocol.resizeAppWindow(hostIp, hostPort, token, srcId, reqWinW, reqWinH)
+                    android.util.Log.i("Desk2XR", "[AppResize] resp [$srcId] applied=${res.appliedWidth}x${res.appliedHeight} changed=${res.changed} resizable=${res.resizable}")
                     mainHandler.post {
                         if (stopFlag.get()) return@post
                         lastXrInitiatedWindowResizeMs = SystemClock.uptimeMillis()
@@ -3174,6 +3234,7 @@ class StreamPanelSession(
                             }
                             return@post
                         }
+                        if (fullSpaceUserResizeInProgress) return@post
                         val curNw = rootFrame.width
                         val curNh = rootFrame.height
                         if (curNw >= 320 && curNh >= 240) {
@@ -3200,7 +3261,8 @@ class StreamPanelSession(
                             }
                         }
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    android.util.Log.w("Desk2XR", "[AppResize] failed [$srcId]: ${e.message}")
                 } finally {
                     aspectAdaptInFlight.set(false)
                 }
@@ -3211,7 +3273,11 @@ class StreamPanelSession(
         val winRatio = nw.toFloat() / vidH.toFloat()
         val vidRatio = codecWidth.toFloat() / codecHeight.toFloat()
         if (abs(ln((winRatio / vidRatio).toDouble())) < 0.075) return
-        if (!aspectAdaptInFlight.compareAndSet(false, true)) return
+        if (!aspectAdaptInFlight.compareAndSet(false, true)) {
+            mainHandler.removeCallbacks(aspectAdaptRunnable)
+            mainHandler.postDelayed(aspectAdaptRunnable, 220L)
+            return
+        }
 
         lastUserDragW = nw
         lastUserDragH = nh

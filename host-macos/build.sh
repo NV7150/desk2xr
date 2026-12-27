@@ -54,6 +54,8 @@ swiftc -O -target "$TARGET" \
     -framework VideoToolbox \
     -framework ScreenCaptureKit \
     -framework ApplicationServices \
+    -framework Carbon \
+    -framework IOKit \
     -framework ImageIO \
     -framework UniformTypeIdentifiers \
     -framework CoreAudio \

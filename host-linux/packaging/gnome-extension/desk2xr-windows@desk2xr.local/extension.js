@@ -61,6 +61,7 @@ class ShellBridgeService {
             const wt = w.get_window_type();
             if (wt !== Meta.WindowType.NORMAL && wt !== Meta.WindowType.DIALOG) continue;
             const rect = w.get_frame_rect();
+            const buf = (typeof w.get_buffer_rect === 'function') ? w.get_buffer_rect() : rect;
             if (w.is_skip_taskbar() && (rect.width < 120 || rect.height < 80)) continue;
             const wmClass = (w.get_wm_class() || '').toString();
             const title = (w.get_title() || '').toString();
@@ -76,6 +77,10 @@ class ShellBridgeService {
             if (isFocused) {
                 fgWinIdStr = idStr;
             }
+            const csdLeft = Math.max(0, Math.round(rect.x - buf.x));
+            const csdTop = Math.max(0, Math.round(rect.y - buf.y));
+            const csdRight = Math.max(0, Math.round((buf.x + buf.width) - (rect.x + rect.width)));
+            const csdBottom = Math.max(0, Math.round((buf.y + buf.height) - (rect.y + rect.height)));
             windows.push({
                 id: idStr,
                 window_id: wid,
@@ -86,8 +91,14 @@ class ShellBridgeService {
                 y: Math.round(rect.y),
                 width: Math.max(0, Math.round(rect.width)),
                 height: Math.max(0, Math.round(rect.height)),
+                csd_left: csdLeft,
+                csd_top: csdTop,
+                csd_right: csdRight,
+                csd_bottom: csdBottom,
+                buf_width: Math.max(0, Math.round(buf.width)),
+                buf_height: Math.max(0, Math.round(buf.height)),
                 minimized: Boolean(w.minimized),
-                resizable: Boolean(w.allows_resize()),
+                resizable: Boolean(w.allows_resize() || w.get_maximized() !== 0),
                 focused: isFocused,
             });
         }
@@ -129,15 +140,34 @@ class ShellBridgeService {
         if (!w) return [false, 0, 0];
         const targetW = Math.max(320, Math.min(3840, width | 0));
         const targetH = Math.max(240, Math.min(2160, height | 0));
-        if (!w.allows_resize()) {
+        const wasMax = w.get_maximized();
+        if (!w.allows_resize() && wasMax === 0) {
             const cur = w.get_frame_rect();
             return [true, Math.round(cur.width), Math.round(cur.height)];
         }
-        if (w.get_maximized() !== 0) {
+        if (wasMax !== 0) {
             w.unmaximize(Meta.MaximizeFlags.BOTH);
         }
+        const work = (typeof w.get_work_area_current_monitor === 'function')
+            ? w.get_work_area_current_monitor()
+            : null;
+        let tw = targetW;
+        let th = targetH;
         const r = w.get_frame_rect();
-        w.move_resize_frame(true, Math.round(r.x), Math.round(r.y), targetW, targetH);
+        let nx = Math.round(r.x);
+        let ny = Math.round(r.y);
+        if (work && work.width >= 320 && work.height >= 240) {
+            if (tw > work.width || th > work.height) {
+                const down = Math.min(work.width / tw, work.height / th);
+                tw = Math.max(320, Math.min(work.width, Math.round(tw * down)));
+                th = Math.max(240, Math.min(work.height, Math.round(th * down)));
+            }
+            const maxX = Math.max(work.x, work.x + work.width - tw);
+            const maxY = Math.max(work.y, work.y + work.height - th);
+            nx = Math.max(work.x, Math.min(maxX, nx));
+            ny = Math.max(work.y, Math.min(maxY, ny));
+        }
+        w.move_resize_frame(true, nx, ny, tw, th);
         const after = w.get_frame_rect();
         return [true, Math.round(after.width), Math.round(after.height)];
     }

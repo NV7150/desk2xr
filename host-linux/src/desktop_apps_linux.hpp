@@ -25,6 +25,12 @@ struct LinuxWindowInfo {
     int y = 0;
     int width = 0;
     int height = 0;
+    int csdLeft = 0;
+    int csdTop = 0;
+    int csdRight = 0;
+    int csdBottom = 0;
+    int bufWidth = 0;
+    int bufHeight = 0;
     bool minimized = false;
     bool resizable = true;
     bool focused = false;
@@ -246,6 +252,14 @@ inline bool parseShellBridgeWindowsJson(
         w.y = jsonGetInt(obj, "y", 0);
         w.width = jsonGetInt(obj, "width", 0);
         w.height = jsonGetInt(obj, "height", 0);
+        w.csdLeft = std::max(0, jsonGetInt(obj, "csd_left", 0));
+        w.csdTop = std::max(0, jsonGetInt(obj, "csd_top", 0));
+        w.csdRight = std::max(0, jsonGetInt(obj, "csd_right", 0));
+        w.csdBottom = std::max(0, jsonGetInt(obj, "csd_bottom", 0));
+        w.bufWidth = jsonGetInt(obj, "buf_width", 0);
+        w.bufHeight = jsonGetInt(obj, "buf_height", 0);
+        if (w.bufWidth <= 0) w.bufWidth = w.width;
+        if (w.bufHeight <= 0) w.bufHeight = w.height;
         w.minimized = jsonGetBool(obj, "minimized", false);
         w.resizable = jsonGetBool(obj, "resizable", true);
         w.focused = jsonGetBool(obj, "focused", false);

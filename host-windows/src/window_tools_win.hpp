@@ -823,6 +823,150 @@ inline std::wstring normalize_alnum_lower_w(const std::wstring& s) {
     return out;
 }
 
+struct AppsFolderTargetInfo {
+    std::wstring targetExePathLower;
+    std::wstring targetExeBaseLower;
+    std::wstring processStartBaseLower;
+    std::wstring packageInstallDirLower;
+};
+
+inline std::wstring extract_squirrel_process_start_exe_lower(const std::wstring& argsW) {
+    if (argsW.empty()) return {};
+    const std::wstring lower = to_lower_wide(argsW);
+    const std::wstring flag = L"--processstart";
+    size_t searchFrom = 0;
+    while (searchFrom < lower.size()) {
+        size_t pos = lower.find(flag, searchFrom);
+        if (pos == std::wstring::npos) return {};
+        const bool startOk = (pos == 0) || std::iswspace(lower[pos - 1]);
+        size_t after = pos + flag.size();
+        const bool endOk = (after >= lower.size()) || std::iswspace(lower[after]) || lower[after] == L'=';
+        if (!startOk || !endOk) {
+            searchFrom = pos + flag.size();
+            continue;
+        }
+        while (after < lower.size() && (lower[after] == L' ' || lower[after] == L'\t' || lower[after] == L'=')) {
+            ++after;
+        }
+        if (after >= lower.size()) return {};
+        std::wstring token;
+        if (lower[after] == L'"') {
+            ++after;
+            size_t close = lower.find(L'"', after);
+            token = (close == std::wstring::npos) ? lower.substr(after) : lower.substr(after, close - after);
+        } else {
+            size_t end = after;
+            while (end < lower.size() && !std::iswspace(lower[end])) ++end;
+            token = lower.substr(after, end - after);
+        }
+        std::wstring base = wide_basename(token);
+        if (base.empty()) return {};
+        if (base.find(L'.') == std::wstring::npos) {
+            base += L".exe";
+        }
+        return base;
+    }
+    return {};
+}
+
+inline bool match_squirrel_appid_to_proc_stem(
+    const std::string& appIdLowerUtf8,
+    const std::string& procStemLower
+) {
+    if (procStemLower.empty()) return false;
+    const std::string prefix = "com.squirrel.";
+    if (appIdLowerUtf8.rfind(prefix, 0) != 0) return false;
+    const std::string rest = appIdLowerUtf8.substr(prefix.size());
+    if (rest.empty()) return false;
+    const size_t lastDot = rest.find_last_of('.');
+    const std::string lastTok = (lastDot == std::string::npos) ? rest : rest.substr(lastDot + 1);
+    if (!lastTok.empty() && lastTok == procStemLower) return true;
+    const size_t firstDot = rest.find('.');
+    const std::string firstTok = (firstDot == std::string::npos) ? rest : rest.substr(0, firstDot);
+    if (!firstTok.empty() && firstTok == procStemLower) return true;
+    return false;
+}
+
+inline std::wstring query_propstore_string_w(IPropertyStore* pps, const PROPERTYKEY& key) {
+    if (!pps) return {};
+    PROPVARIANT pv{};
+    PropVariantInit(&pv);
+    std::wstring out;
+    if (SUCCEEDED(pps->GetValue(key, &pv))) {
+        if ((pv.vt == VT_LPWSTR || pv.vt == VT_BSTR) && pv.pwszVal && pv.pwszVal[0] != L'\0') {
+            out = pv.pwszVal;
+        }
+    }
+    PropVariantClear(&pv);
+    return out;
+}
+
+inline AppsFolderTargetInfo resolve_taskbar_appid_appsfolder_info_cached_w(const std::wstring& appIdW) {
+    if (appIdW.empty()) return {};
+    const std::wstring cacheKey = to_lower_wide(appIdW);
+    static std::mutex s_mtx;
+    static std::unordered_map<std::wstring, AppsFolderTargetInfo> s_cache;
+    {
+        std::lock_guard<std::mutex> lock(s_mtx);
+        auto it = s_cache.find(cacheKey);
+        if (it != s_cache.end()) {
+            return it->second;
+        }
+    }
+
+    AppsFolderTargetInfo info{};
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool needUninit = (hrCo == S_OK || hrCo == S_FALSE);
+    struct CoGuard {
+        bool active;
+        ~CoGuard() { if (active) CoUninitialize(); }
+    } guard{ needUninit };
+
+    const std::wstring parsingPath = L"shell:AppsFolder\\" + appIdW;
+    winrt::com_ptr<IPropertyStore> pps;
+    if (SUCCEEDED(SHGetPropertyStoreFromParsingName(parsingPath.c_str(), nullptr, GPS_DEFAULT, IID_PPV_ARGS(pps.put()))) && pps) {
+        static const PROPERTYKEY kPkeyLinkTargetParsingPath = {
+            {0xB9B4B3FC, 0x2B51, 0x4A42, {0xB5, 0xD8, 0x32, 0x41, 0x46, 0xAF, 0xCF, 0x25}},
+            2
+        };
+        static const PROPERTYKEY kPkeyLinkArguments = {
+            {0x436F2667, 0x14E2, 0x4FEB, {0xB3, 0x0A, 0x14, 0x6C, 0x53, 0xB5, 0xB6, 0x74}},
+            100
+        };
+        static const PROPERTYKEY kPkeyAppUserModelPackageInstallPath = {
+            {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+            15
+        };
+
+        std::wstring targetPath = query_propstore_string_w(pps.get(), kPkeyLinkTargetParsingPath);
+        if (!targetPath.empty()) {
+            info.targetExePathLower = to_lower_wide(targetPath);
+            info.targetExeBaseLower = wide_basename(info.targetExePathLower);
+        }
+        std::wstring argsW = query_propstore_string_w(pps.get(), kPkeyLinkArguments);
+        if (!argsW.empty()) {
+            info.processStartBaseLower = extract_squirrel_process_start_exe_lower(argsW);
+        }
+        std::wstring pkgDir = query_propstore_string_w(pps.get(), kPkeyAppUserModelPackageInstallPath);
+        if (!pkgDir.empty()) {
+            std::wstring pkgLower = to_lower_wide(pkgDir);
+            while (!pkgLower.empty() && (pkgLower.back() == L'\\' || pkgLower.back() == L'/')) {
+                pkgLower.pop_back();
+            }
+            info.packageInstallDirLower = std::move(pkgLower);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(s_mtx);
+        if (s_cache.size() >= 256u) {
+            s_cache.clear();
+        }
+        s_cache[cacheKey] = info;
+    }
+    return info;
+}
+
 } // namespace window_tools_detail
 
 inline bool does_window_match_taskbar_appid(
@@ -834,10 +978,13 @@ inline bool does_window_match_taskbar_appid(
     const std::wstring appIdW = window_tools_detail::utf8_to_wide_local(appIdUtf8);
     const std::wstring appIdLower = window_tools_detail::to_lower_wide(appIdW);
     const std::string procLower = ascii_lower_copy(winProcName);
+    std::wstring exePathW;
+    std::wstring exePathLowerW;
 
     if (hwnd && IsWindow(hwnd)) {
         DWORD effPid = 0;
-        window_tools_detail::resolve_window_exe_path_w(hwnd, effPid);
+        exePathW = window_tools_detail::resolve_window_exe_path_w(hwnd, effPid);
+        exePathLowerW = window_tools_detail::to_lower_wide(exePathW);
         std::wstring winAumid = window_tools_detail::to_lower_wide(
             window_tools_detail::resolve_window_aumid_w(hwnd, effPid));
         if (!winAumid.empty() && winAumid == appIdLower) {
@@ -853,31 +1000,57 @@ inline bool does_window_match_taskbar_appid(
         }
     }
 
-    if (procLower.empty()) return false;
-    std::string procStem = procLower;
-    if (procStem.size() > 4 && procStem.compare(procStem.size() - 4, 4, ".exe") == 0) {
-        procStem.resize(procStem.size() - 4);
+    std::string effProcLower = procLower;
+    if (!exePathLowerW.empty() && (procLower.empty() || procLower == "applicationframehost.exe")) {
+        effProcLower = ascii_lower_copy(wide_to_utf8(window_tools_detail::wide_basename(exePathW)));
     }
+    if (effProcLower.empty()) return false;
+    std::string effProcStem = effProcLower;
+    if (effProcStem.size() > 4 && effProcStem.compare(effProcStem.size() - 4, 4, ".exe") == 0) {
+        effProcStem.resize(effProcStem.size() - 4);
+    }
+    const std::wstring effProcLowerW = window_tools_detail::utf8_to_wide_local(effProcLower);
 
     std::wstring expanded = window_tools_detail::resolve_taskbar_appid_exe_or_target_w(appIdW);
     if (!expanded.empty()) {
         std::string expBase = ascii_lower_copy(wide_to_utf8(window_tools_detail::wide_basename(expanded)));
-        if (expBase == procLower) return true;
+        if (expBase == effProcLower) return true;
     }
 
-    // Check common appId shapes: "Chrome", "electron.app.Obsidian", "...\Foo.exe"
+    // Check common appId shapes: "Chrome", "electron.app.Obsidian", "com.squirrel.Discord.Discord", "...\Foo.exe"
     std::string appIdLowerUtf8 = ascii_lower_copy(appIdUtf8);
-    if (appIdLowerUtf8 == procStem || appIdLowerUtf8 == procLower) return true;
-    if (appIdLowerUtf8 == "chrome" && procLower == "chrome.exe") return true;
-    if (appIdLowerUtf8 == "mse" && procLower == "msedge.exe") return true;
+    if (appIdLowerUtf8 == effProcStem || appIdLowerUtf8 == effProcLower) return true;
+    if (appIdLowerUtf8 == "chrome" && effProcLower == "chrome.exe") return true;
+    if ((appIdLowerUtf8 == "msedge" || appIdLowerUtf8 == "mse") && effProcLower == "msedge.exe") return true;
     size_t lastSlash = appIdLowerUtf8.find_last_of("\\/");
-    if (lastSlash != std::string::npos && appIdLowerUtf8.substr(lastSlash + 1) == procLower) {
+    if (lastSlash != std::string::npos && appIdLowerUtf8.substr(lastSlash + 1) == effProcLower) {
         return true;
     }
     const std::string electronPrefix = "electron.app.";
     if (appIdLowerUtf8.rfind(electronPrefix, 0) == 0) {
         std::string tail = appIdLowerUtf8.substr(electronPrefix.size());
-        if (tail == procStem) return true;
+        if (tail == effProcStem) return true;
+    }
+    if (window_tools_detail::match_squirrel_appid_to_proc_stem(appIdLowerUtf8, effProcStem)) {
+        return true;
+    }
+
+    // Resolve Microsoft.AutoGenerated.{GUID}, Squirrel, and packaged apps via shell:AppsFolder metadata.
+    const auto afInfo = window_tools_detail::resolve_taskbar_appid_appsfolder_info_cached_w(appIdW);
+    if (!afInfo.processStartBaseLower.empty() && afInfo.processStartBaseLower == effProcLowerW) {
+        return true;
+    }
+    if (!afInfo.targetExeBaseLower.empty() && afInfo.targetExeBaseLower != L"update.exe" &&
+        afInfo.targetExeBaseLower == effProcLowerW) {
+        return true;
+    }
+    if (afInfo.packageInstallDirLower.size() >= 12u && !exePathLowerW.empty() &&
+        exePathLowerW.size() > afInfo.packageInstallDirLower.size() &&
+        exePathLowerW.compare(0, afInfo.packageInstallDirLower.size(), afInfo.packageInstallDirLower) == 0) {
+        const wchar_t sep = exePathLowerW[afInfo.packageInstallDirLower.size()];
+        if (sep == L'\\' || sep == L'/') {
+            return true;
+        }
     }
     return false;
 }

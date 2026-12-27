@@ -73,6 +73,39 @@ import com.k_root.desk2xr.StreamPanelSession.Companion.rawKeyPacerHandler
 import com.k_root.desk2xr.StreamPanelSession.HeldDispatchKey
 import com.k_root.desk2xr.StreamPanelSession.ShellViewportUpdate
 
+internal fun applySoftKeyboardInputType(
+    editText: EditText,
+    isSecureContext: Boolean,
+    setResetting: (Boolean) -> Unit,
+) {
+    val desiredType = if (isSecureContext) {
+        InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+    } else {
+        InputType.TYPE_CLASS_TEXT
+    }
+    val desiredImeOpts = if (isSecureContext) {
+        EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_DONE
+    } else {
+        EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
+    }
+    if (editText.inputType == desiredType && editText.imeOptions == desiredImeOpts) {
+        return
+    }
+    setResetting(true)
+    try {
+        editText.inputType = desiredType
+        editText.imeOptions = desiredImeOpts
+        editText.setText(" ")
+        editText.setSelection(1)
+    } finally {
+        setResetting(false)
+    }
+    val imm = editText.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+    imm?.restartInput(editText)
+}
+
 internal fun processSentinelImeEditable(
     s: Editable,
     editText: EditText,

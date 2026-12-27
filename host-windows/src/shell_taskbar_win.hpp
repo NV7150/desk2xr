@@ -24,6 +24,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace desk2xr {
@@ -140,6 +141,96 @@ struct TaskbarItemsCacheState {
     std::chrono::steady_clock::time_point cachedAt{};
     RECT cachedTrayRc{};
 };
+
+inline void dedupe_taskbar_raw_items(std::vector<TaskbarItemsCacheState::CachedRawItem>& items) {
+    if (items.size() < 2u) return;
+    std::vector<TaskbarItemsCacheState::CachedRawItem> out;
+    out.reserve(items.size());
+    std::unordered_map<std::string, size_t> appIndexById;
+    for (auto& it : items) {
+        if (it.kind != "app" || it.app_id.empty()) {
+            out.push_back(std::move(it));
+            continue;
+        }
+        const std::string key = ascii_lower_copy(it.app_id);
+        auto found = appIndexById.find(key);
+        if (found == appIndexById.end()) {
+            appIndexById[key] = out.size();
+            out.push_back(std::move(it));
+        } else {
+            auto& dst = out[found->second];
+            if (it.rect.left < dst.rect.left) {
+                dst.rect = it.rect;
+            }
+            dst.rawRunningHint = dst.rawRunningHint || it.rawRunningHint;
+            if (dst.name.empty() && !it.name.empty()) {
+                dst.name = std::move(it.name);
+            }
+            if (dst.raw_name.empty() && !it.raw_name.empty()) {
+                dst.raw_name = std::move(it.raw_name);
+            }
+        }
+    }
+    items = std::move(out);
+}
+
+inline void assign_unmatched_windows_by_running_taskbar_name(
+    std::vector<ShellTaskbarNavItem>& items,
+    const std::vector<bool>& rawRunningHints,
+    const std::vector<WindowSource>& wins,
+    std::unordered_set<std::string>& matchedWinIds
+) {
+    auto ends_with_sep_name = [](const std::string& titleLower, const std::string& nameLower) -> bool {
+        static const char* kSeps[] = { " - ", " \xE2\x80\x94 ", " \xE2\x80\x93 ", " | " };
+        for (const char* sep : kSeps) {
+            const std::string suffix = std::string(sep) + nameLower;
+            if (titleLower.size() > suffix.size() &&
+                titleLower.compare(titleLower.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (const auto& w : wins) {
+        if (w.id.empty() || matchedWinIds.count(w.id)) continue;
+        const std::string titleLower = normalize_match_text_lower(w.title);
+        if (titleLower.empty()) continue;
+
+        size_t matchCount = 0;
+        size_t bestIdx = 0;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& it = items[i];
+            if (it.kind != "app" || !it.window_ids.empty()) continue;
+            if (i >= rawRunningHints.size() || !rawRunningHints[i]) continue;
+
+            const std::string nameLower = normalize_match_text_lower(it.name);
+            const std::string rawLower = normalize_match_text_lower(it.raw_name);
+            bool nameMatch = false;
+            if (nameLower.size() >= 2u) {
+                if (titleLower == nameLower || ends_with_sep_name(titleLower, nameLower)) {
+                    nameMatch = true;
+                }
+            }
+            bool rawMatch = false;
+            if (!rawLower.empty()) {
+                const std::string titlePrefix = titleLower + " - ";
+                if (rawLower == titleLower || rawLower.rfind(titlePrefix, 0) == 0) {
+                    rawMatch = true;
+                }
+            }
+            if (nameMatch || rawMatch) {
+                bestIdx = i;
+                ++matchCount;
+                if (matchCount > 1u) break;
+            }
+        }
+        if (matchCount == 1u) {
+            items[bestIdx].window_ids.push_back(w.id);
+            matchedWinIds.insert(w.id);
+        }
+    }
+}
 
 inline bool bytes_contain_utf16le_ci(
     const std::vector<uint8_t>& blob,
@@ -1364,6 +1455,7 @@ inline std::vector<ShellTaskbarNavItem> enumerate_shell_taskbar_items_cached(
                 if (rank(a.kind) != rank(b.kind)) return rank(a.kind) < rank(b.kind);
                 return a.rect.left < b.rect.left;
             });
+            shell_taskbar_detail::dedupe_taskbar_raw_items(rawItems);
             std::lock_guard<std::mutex> lock(cache.mtx);
             cache.cachedRaw = rawItems;
             cache.cachedAt = now;
@@ -1372,7 +1464,10 @@ inline std::vector<ShellTaskbarNavItem> enumerate_shell_taskbar_items_cached(
     }
 
     std::vector<ShellTaskbarNavItem> result;
+    std::vector<bool> rawRunningHints;
+    std::unordered_set<std::string> matchedWinIds;
     result.reserve(rawItems.size());
+    rawRunningHints.reserve(rawItems.size());
     for (const auto& r : rawItems) {
         ShellTaskbarNavItem item;
         item.kind = r.kind;
@@ -1384,13 +1479,26 @@ inline std::vector<ShellTaskbarNavItem> enumerate_shell_taskbar_items_cached(
             for (const auto& w : wins) {
                 if (does_window_match_taskbar_appid(w.hwnd, w.process_name, r.app_id)) {
                     item.window_ids.push_back(w.id);
+                    if (!w.id.empty()) {
+                        matchedWinIds.insert(w.id);
+                    }
                 }
             }
-            item.is_running = r.rawRunningHint || !item.window_ids.empty();
+        }
+        rawRunningHints.push_back(r.rawRunningHint);
+        result.push_back(std::move(item));
+    }
+
+    shell_taskbar_detail::assign_unmatched_windows_by_running_taskbar_name(
+        result, rawRunningHints, wins, matchedWinIds);
+
+    for (size_t i = 0; i < result.size(); ++i) {
+        auto& item = result[i];
+        if (item.kind == "app") {
+            item.is_running = rawRunningHints[i] || !item.window_ids.empty();
             item.is_pinned = shell_taskbar_detail::is_taskbar_appid_pinned_cached(
                 item.app_id, item.name, item.is_running);
         }
-        result.push_back(std::move(item));
     }
     return result;
 }

@@ -165,6 +165,8 @@ private:
         std::string streamPath;
         int width = 0;
         int height = 0;
+        int cropX = 0;
+        int cropY = 0;
         double scale = 1.0;
         bool useLogicalCoords = false;
         bool calibrated = false;

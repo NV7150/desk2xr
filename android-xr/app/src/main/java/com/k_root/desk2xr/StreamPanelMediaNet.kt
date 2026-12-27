@@ -1548,8 +1548,22 @@ internal fun StreamPanelSession.onCodecConfigured(w: Int, h: Int) {
             }
             mainHandler.removeCallbacks(aspectAdaptRunnable)
             val nowMs = SystemClock.uptimeMillis()
+            if (isEmbeddedInFullSpacePanel && !hadPrevSize) {
+                if (pendingUserResizeAfterFirstFrame) {
+                    pendingUserResizeAfterFirstFrame = false
+                    mainHandler.removeCallbacks(aspectAdaptRunnable)
+                    mainHandler.postDelayed(aspectAdaptRunnable, 80L)
+                } else if (!fullSpaceUserResizeInProgress && (abs(w - initSrcW) > 16 || abs(h - initSrcH) > 16)) {
+                    suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, nowMs + 600L)
+                    FullSpaceSessionController.onEmbeddedStreamSizeOrAspectChanged(
+                        streamUriStr, w, h, aspectRatioLocked, snapSize = true
+                    )
+                }
+                return@post
+            }
             val isRecentXrWinResize = (srcType == "window" && (nowMs - lastXrInitiatedWindowResizeMs) < 2200L)
             if (isEmbeddedInFullSpacePanel && srcType == "window" && hadPrevSize && !isRecentXrWinResize) {
+                if (fullSpaceUserResizeInProgress) return@post
                 suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, nowMs + 1600L)
                 FullSpaceSessionController.onEmbeddedStreamSizeOrAspectChanged(
                     streamUriStr,
@@ -1563,6 +1577,7 @@ internal fun StreamPanelSession.onCodecConfigured(w: Int, h: Int) {
                 return@post
             }
             if (isRecentXrWinResize) {
+                if (fullSpaceUserResizeInProgress) return@post
                 val curNw = rootFrame.width
                 val curNh = rootFrame.height
                 if (curNw >= 320 && curNh >= 240) {
@@ -1588,6 +1603,7 @@ internal fun StreamPanelSession.onCodecConfigured(w: Int, h: Int) {
                         } else if (isEmbeddedInFullSpacePanel) {
                             val targetPxW = FullSpaceGeometry.clampPanelPixels(w, h).first
                             if (abs(curNw - targetPxW) > 16) {
+                                suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, nowMs + 1600L)
                                 FullSpaceSessionController.onEmbeddedStreamSizeOrAspectChanged(
                                     streamUriStr, w, h, aspectRatioLocked, snapSize = true
                                 )

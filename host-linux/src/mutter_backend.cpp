@@ -1616,6 +1616,55 @@ bool MutterDisplayManager::closeWindow(const std::string& id) {
     return ok != FALSE;
 }
 
+static WindowCsdInsets makeCsdInsets(const LinuxWindowInfo& w) {
+    WindowCsdInsets csd;
+    csd.left = std::max(0, w.csdLeft);
+    csd.top = std::max(0, w.csdTop);
+    csd.right = std::max(0, w.csdRight);
+    csd.bottom = std::max(0, w.csdBottom);
+    csd.frameW = w.width;
+    csd.frameH = w.height;
+    csd.bufW = w.bufWidth > 0 ? w.bufWidth : w.width;
+    csd.bufH = w.bufHeight > 0 ? w.bufHeight : w.height;
+    return csd;
+}
+
+static std::optional<WindowCsdInsets> queryWindowCsdDirect(GDBusConnection* conn, uint64_t windowId) {
+    if (!conn || windowId == 0) return std::nullopt;
+    GError* err = nullptr;
+    GVariant* res = g_dbus_connection_call_sync(
+        conn,
+        "io.github.torch_katsuragi.Desk2XR.ShellBridge",
+        "/io/github/torch_katsuragi/Desk2XR/ShellBridge",
+        "io.github.torch_katsuragi.Desk2XR.ShellBridge",
+        "ListWindows",
+        nullptr,
+        G_VARIANT_TYPE("(s)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        120,
+        nullptr,
+        &err
+    );
+    if (!res) {
+        if (err) g_error_free(err);
+        return std::nullopt;
+    }
+    const gchar* jsonC = nullptr;
+    g_variant_get(res, "(&s)", &jsonC);
+    std::string json = jsonC ? jsonC : "";
+    g_variant_unref(res);
+
+    std::vector<LinuxWindowInfo> wins;
+    std::string fgId;
+    parseShellBridgeWindowsJson(json, wins, fgId);
+    for (const auto& w : wins) {
+        if (w.windowId == windowId) {
+            return makeCsdInsets(w);
+        }
+    }
+    return std::nullopt;
+}
+
 MutterDisplayManager::ResizeWindowResult MutterDisplayManager::resizeWindow(const std::string& id, int width, int height) {
     ResizeWindowResult out;
     auto winOpt = resolveWindow(id);
@@ -1655,6 +1704,47 @@ MutterDisplayManager::ResizeWindowResult MutterDisplayManager::resizeWindow(cons
     g_variant_unref(res);
     out.ok = (ok != FALSE);
     if (aw > 0 && ah > 0) {
+        std::optional<LinuxWindowInfo> settledWin;
+        int prevW = winOpt->width;
+        int prevH = winOpt->height;
+        int stableCount = 0;
+        for (int i = 0; i < 6; ++i) {
+            usleep(40000);
+            if (auto afterWin = resolveWindow(id)) {
+                settledWin = afterWin;
+                aw = afterWin->width;
+                ah = afterWin->height;
+                if (std::abs(aw - tw) <= 4 && std::abs(ah - th) <= 4) {
+                    break;
+                }
+                if (aw != winOpt->width || ah != winOpt->height) {
+                    if (aw == prevW && ah == prevH) {
+                        ++stableCount;
+                        if (stableCount >= 2) break;
+                    } else {
+                        stableCount = 0;
+                    }
+                }
+                prevW = aw;
+                prevH = ah;
+            }
+        }
+        if (settledWin) {
+            std::shared_ptr<PipeWireCaptureStream> pw;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (auto it = windowStreams_.find(id); it != windowStreams_.end()) {
+                    pw = it->second;
+                }
+            }
+            if (pw) {
+                pw->setCsdInsets(makeCsdInsets(*settledWin));
+            }
+            {
+                std::lock_guard<std::mutex> ilk(inputMu_);
+                inputCache_.erase(id);
+            }
+        }
         out.changed = (aw != winOpt->width || ah != winOpt->height);
         out.appliedW = aw;
         out.appliedH = ah;
@@ -2028,6 +2118,7 @@ std::vector<uint8_t> MutterDisplayManager::captureThumbnailJpeg(const std::strin
 
 void MutterDisplayManager::stopWindowStreamLocked(const std::string& windowId, const std::shared_ptr<PipeWireCaptureStream>& pw) {
     if (!pw) return;
+    pw->stopping.store(true, std::memory_order_release);
     std::string path = pw->streamObjPath;
     pw->stop();
     if (dbusConn_ && !path.empty()) {
@@ -2046,8 +2137,10 @@ std::shared_ptr<PipeWireCaptureStream> MutterDisplayManager::ensureWindowStreamL
     if (!initialized_.load() && !initLocked()) return nullptr;
     if (auto it = windowStreams_.find(win.id); it != windowStreams_.end() && it->second) {
         if (!it->second->isDead() && isStreamObjectAliveLocked(it->second->streamObjPath)) {
+            it->second->setCsdInsets(makeCsdInsets(win));
             return it->second;
         }
+        it->second->stopping.store(true, std::memory_order_release);
         it->second->stop();
         windowStreams_.erase(it);
     }
@@ -2104,6 +2197,13 @@ std::shared_ptr<PipeWireCaptureStream> MutterDisplayManager::ensureWindowStreamL
     pw->reqHeight = std::max(64, win.height);
     pw->reqHz = 60;
     pw->isVirtual = false;
+    pw->setCsdInsets(makeCsdInsets(win));
+    g_object_ref(conn);
+    std::shared_ptr<GDBusConnection> connRef(conn, [](GDBusConnection* c) { if (c) g_object_unref(c); });
+    const uint64_t targetWinId = win.windowId;
+    pw->refreshCsdFn = [connRef, targetWinId]() {
+        return queryWindowCsdDirect(connRef.get(), targetWinId);
+    };
 
     if (!pw->start()) return nullptr;
     {
@@ -2608,9 +2708,10 @@ void MutterDisplayManager::restoreOnExit() {
 MutterDisplayManager::InputTargetCache MutterDisplayManager::getOrRefreshInputTarget(const std::string& monitorId) {
     InputTargetCache tgt;
     uint64_t now = monotonicUs();
+    const uint64_t ttlUs = (monitorId.rfind("win_", 0) == 0) ? 250000ULL : 1500000ULL;
     {
         std::lock_guard<std::mutex> ilk(inputMu_);
-        if (auto it = inputCache_.find(monitorId); it != inputCache_.end() && (now - it->second.tsUs) < 1500000ULL) {
+        if (auto it = inputCache_.find(monitorId); it != inputCache_.end() && (now - it->second.tsUs) < ttlUs) {
             return it->second;
         }
     }
@@ -2627,6 +2728,8 @@ MutterDisplayManager::InputTargetCache MutterDisplayManager::getOrRefreshInputTa
             std::lock_guard<std::mutex> flk(pw->frameMu);
             tgt.width = pw->latestFrame.width > 0 ? pw->latestFrame.width : pw->reqWidth;
             tgt.height = pw->latestFrame.height > 0 ? pw->latestFrame.height : pw->reqHeight;
+            tgt.cropX = pw->cropX;
+            tgt.cropY = pw->cropY;
         }
         if (tgt.streamPath.empty() || tgt.width <= 0 || tgt.height <= 0) {
             if (auto winOpt = resolveWindow(monitorId)) {
@@ -2674,9 +2777,12 @@ MutterDisplayManager::InputTargetCache MutterDisplayManager::getOrRefreshInputTa
 std::pair<double, double> MutterDisplayManager::mapNormToStreamCoords(const InputTargetCache& tgt, float normX, float normY) {
     double nx = std::clamp(static_cast<double>(normX), 0.0, 1.0);
     double ny = std::clamp(static_cast<double>(normY), 0.0, 1.0);
-    double maxX = tgt.useLogicalCoords ? (tgt.width / std::max(1.0, tgt.scale)) : static_cast<double>(tgt.width);
-    double maxY = tgt.useLogicalCoords ? (tgt.height / std::max(1.0, tgt.scale)) : static_cast<double>(tgt.height);
-    return {nx * std::max(1.0, maxX - 1.0), ny * std::max(1.0, maxY - 1.0)};
+    double divScale = tgt.useLogicalCoords ? std::max(1.0, tgt.scale) : 1.0;
+    double ox = static_cast<double>(tgt.cropX) / divScale;
+    double oy = static_cast<double>(tgt.cropY) / divScale;
+    double maxX = static_cast<double>(tgt.width) / divScale;
+    double maxY = static_cast<double>(tgt.height) / divScale;
+    return {ox + nx * std::max(1.0, maxX - 1.0), oy + ny * std::max(1.0, maxY - 1.0)};
 }
 
 bool MutterDisplayManager::probePointerMotionSync(const std::string& monitorId, float normX, float normY, std::string* errOut) {

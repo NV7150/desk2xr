@@ -7,6 +7,7 @@
 #include "kb_bridge.hpp"
 #include "mcp_core.hpp"
 #include "mutter_backend.hpp"
+#include "pw_stream_helper.hpp"
 #include "updater.hpp"
 #include "video_encoder.hpp"
 #include "vk_keymap.hpp"
@@ -863,11 +864,15 @@ int runE2eTest() {
         std::vector<LinuxWindowInfo> parsedWins;
         std::string fgId;
         const std::string sampleJson =
-            R"({"foreground_window_id":"win_42","windows":[{"id":"win_42","window_id":42,"title":"Editor","process":"code","desktop_id":"code.desktop","x":10,"y":20,"width":1200,"height":800,"minimized":false,"resizable":true,"focused":true},{"id":"win_99","window_id":99,"title":"Files","process":"org.gnome.Nautilus","desktop_id":"org.gnome.Nautilus.desktop","x":50,"y":60,"width":900,"height":600,"minimized":true,"resizable":true,"focused":false}]})";
+            R"({"foreground_window_id":"win_42","windows":[{"id":"win_42","window_id":42,"title":"Editor","process":"code","desktop_id":"code.desktop","x":10,"y":20,"width":1200,"height":800,"csd_left":26,"csd_top":23,"csd_right":26,"csd_bottom":29,"buf_width":1252,"buf_height":852,"minimized":false,"resizable":true,"focused":true},{"id":"win_99","window_id":99,"title":"Files","process":"org.gnome.Nautilus","desktop_id":"org.gnome.Nautilus.desktop","x":50,"y":60,"width":900,"height":600,"minimized":true,"resizable":true,"focused":false}]})";
         bool okParse = parseShellBridgeWindowsJson(sampleJson, parsedWins, fgId);
         if (!okParse || parsedWins.size() != 2 || fgId != "win_42" ||
             parsedWins[0].windowId != 42 || parsedWins[1].windowId != 99 ||
-            !parsedWins[1].minimized || parsedWins[0].desktopId != "code.desktop") {
+            !parsedWins[1].minimized || parsedWins[0].desktopId != "code.desktop" ||
+            parsedWins[0].csdLeft != 26 || parsedWins[0].csdTop != 23 ||
+            parsedWins[0].csdRight != 26 || parsedWins[0].csdBottom != 29 ||
+            parsedWins[0].bufWidth != 1252 || parsedWins[0].bufHeight != 852 ||
+            parsedWins[1].bufWidth != 900 || parsedWins[1].bufHeight != 600) {
             std::fprintf(stderr, "FAIL [app_window]: parseShellBridgeWindowsJson mismatch (ok=%d sz=%zu fg=%s)\n",
                          okParse ? 1 : 0, parsedWins.size(), fgId.c_str());
             return 1;
@@ -883,7 +888,32 @@ int runE2eTest() {
             std::fprintf(stderr, "FAIL [app_window]: sourcesJson contract missing fields: %s\n", srcJson.c_str());
             return 1;
         }
-        std::printf("PASS [app_window]: ShellBridge JSON parser, favorites(%zu), sourcesJson dock_stream_available=false, and secure_desktop_active verified\n",
+        auto c1 = computeClampedVideoCrop(2560, 1600, 0, 0, 2494, 1568);
+        auto c2 = computeClampedVideoCrop(2560, 1600, 26, 23, 1200, 800);
+        auto c3 = computeClampedVideoCrop(2560, 1600, 2400, 1500, 500, 500);
+        auto c4 = computeClampedVideoCrop(2560, 1600, -10, -5, 0, 0);
+        if (c1.x != 0 || c1.y != 0 || c1.w != 2494 || c1.h != 1568 ||
+            c2.x != 26 || c2.y != 23 || c2.w != 1200 || c2.h != 800 ||
+            c3.x != 2400 || c3.y != 1500 || c3.w != 160 || c3.h != 100 ||
+            c4.x != 0 || c4.y != 0 || c4.w != 2560 || c4.h != 1600) {
+            std::fprintf(stderr, "FAIL [app_window]: computeClampedVideoCrop mismatch\n");
+            return 1;
+        }
+        WindowCsdInsets csd1x{26, 23, 26, 29, 1576, 1518, 1628, 1570};
+        WindowCsdInsets csd2x{26, 23, 26, 29, 800, 600, 852, 652};
+        WindowCsdInsets csdMax{0, 0, 0, 0, 2560, 1568, 2560, 1568};
+        auto d1 = applyCsdInsetsToVideoCrop({0, 0, 1628, 1570}, csd1x, 2560, 1600);
+        auto d2 = applyCsdInsetsToVideoCrop({0, 0, 1704, 1304}, csd2x, 2560, 1600);
+        auto d3 = applyCsdInsetsToVideoCrop({0, 0, 2560, 1568}, csdMax, 2560, 1600);
+        auto d4 = applyCsdInsetsToVideoCrop({0, 0, 1576, 1518}, csd1x, 2560, 1600);
+        if (d1.x != 26 || d1.y != 23 || d1.w != 1576 || d1.h != 1518 ||
+            d2.x != 52 || d2.y != 46 || d2.w != 1600 || d2.h != 1200 ||
+            d3.x != 0 || d3.y != 0 || d3.w != 2560 || d3.h != 1568 ||
+            d4.x != 0 || d4.y != 0 || d4.w != 1576 || d4.h != 1518) {
+            std::fprintf(stderr, "FAIL [app_window]: applyCsdInsetsToVideoCrop mismatch\n");
+            return 1;
+        }
+        std::printf("PASS [app_window]: ShellBridge JSON parser, favorites(%zu), VideoCrop+CSD clamping, sourcesJson dock_stream_available=false, and secure_desktop_active verified\n",
                     favs.size());
     }
     return 0;

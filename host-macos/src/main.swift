@@ -25,7 +25,16 @@ func runSelfTest() -> Int32 {
         fputs("FAIL [input]: VK mapping check failed\n", stderr)
         return 1
     }
-    print("PASS [input] Windows VK -> macOS CGKeyCode mapping")
+    guard let mA = InputInjector.lookupAsciiKey(UInt16(Character("a").asciiValue!)), mA.keyCode == 0x00 && !mA.shift,
+          let mM = InputInjector.lookupAsciiKey(UInt16(Character("m").asciiValue!)), mM.keyCode == 0x2E && !mM.shift,
+          let m1 = InputInjector.lookupAsciiKey(UInt16(Character("1").asciiValue!)), m1.keyCode == 0x12 && !m1.shift,
+          let mUA = InputInjector.lookupAsciiKey(UInt16(Character("A").asciiValue!)), mUA.keyCode == 0x00 && mUA.shift,
+          let mSp = InputInjector.lookupAsciiKey(0x20), mSp.keyCode == 0x31 && !mSp.shift,
+          (UInt16(0x20)...UInt16(0x7E)).allSatisfy({ InputInjector.lookupAsciiKey($0) != nil }) else {
+        fputs("FAIL [input]: ASCII key mapping check failed\n", stderr)
+        return 1
+    }
+    print("PASS [input] Windows VK & ASCII -> macOS CGKeyCode mapping")
 
     let mons = DisplayManager.shared.enumerateMonitors()
     let srcJson = DisplayManager.shared.sourcesJson()
@@ -334,8 +343,16 @@ func runSelfTest() -> Int32 {
             return 1
         }
         let prop = DisplayManager.computeProportionalWindowTarget(reqW: 2400, reqH: 1200, minW: 320, minH: 240, maxW: 1600, maxH: 1000)
-        guard prop.width == 1600, prop.height == 800 else {
-            fputs("FAIL [AppWindowMac]: proportional target mismatch \(prop)\n", stderr)
+        let propPort = DisplayManager.computeProportionalWindowTarget(reqW: 593, reqH: 719, minW: 980, minH: 240, maxW: 2048, maxH: 1252)
+        let propExt = DisplayManager.computeProportionalWindowTarget(reqW: 350, reqH: 700, minW: 980, minH: 240, maxW: 2048, maxH: 1252)
+        let propWide = DisplayManager.computeProportionalWindowTarget(reqW: 834, reqH: 417, minW: 980, minH: 600, maxW: 2048, maxH: 1252)
+        let propSq = DisplayManager.computeProportionalWindowTarget(reqW: 762, reqH: 559, minW: 980, minH: 600, maxW: 2048, maxH: 1252)
+        guard prop.width == 1600, prop.height == 800,
+              propPort.width == 980, propPort.height == 1188,
+              propExt.width == 980, propExt.height == 1252,
+              propWide.width == 1200, propWide.height == 600,
+              propSq.width == 980, propSq.height == 719 else {
+            fputs("FAIL [AppWindowMac]: proportional target mismatch \(prop) \(propPort) \(propExt) \(propWide) \(propSq)\n", stderr)
             return 1
         }
         let capDims = VideoStreamPipeline.computeWindowCaptureDimensions(
@@ -352,6 +369,38 @@ func runSelfTest() -> Int32 {
         guard KdvFlag.secureDesktopActive == 0x4000,
               DisplayManager.shared.sourcesJson().contains("\"secure_desktop_active\":") else {
             fputs("FAIL [AppWindowMac]: secure_desktop_active contract mismatch\n", stderr)
+            return 1
+        }
+        // Modal sheet filtering: nested unnamed Apple TV sheet dropped; two distinct Finder AXStandardWindows kept.
+        let tvMain = MacWindowInfo(id: "win_3234", windowID: 3234, pid: 100, title: "TV", processName: "TV", x: 414, y: 160, width: 980, height: 580)
+        let tvSheet = MacWindowInfo(id: "win_3288", windowID: 3288, pid: 100, title: "TV", processName: "TV", x: 611, y: 237, width: 586, height: 426)
+        let filteredTv = DisplayManager.filterOutChildModalWindows(
+            [(tvSheet, false), (tvMain, true)],
+            standardAxBoundsByPid: [100: [CGRect(x: 414, y: 160, width: 980, height: 580)]]
+        )
+        guard filteredTv.count == 1 && filteredTv[0].id == "win_3234" else {
+            fputs("FAIL [AppWindowMac]: modal sheet filter failed for TV: \(filteredTv.map { $0.id })\n", stderr)
+            return 1
+        }
+        let finderBack = MacWindowInfo(id: "win_200", windowID: 200, pid: 200, title: "Docs", processName: "Finder", x: 100, y: 100, width: 1000, height: 700)
+        let finderFront = MacWindowInfo(id: "win_201", windowID: 201, pid: 200, title: "Sub", processName: "Finder", x: 180, y: 160, width: 640, height: 420)
+        let filteredFinder = DisplayManager.filterOutChildModalWindows(
+            [(finderFront, true), (finderBack, true)],
+            standardAxBoundsByPid: [200: [
+                CGRect(x: 100, y: 100, width: 1000, height: 700),
+                CGRect(x: 180, y: 160, width: 640, height: 420),
+            ]]
+        )
+        guard filteredFinder.count == 2 else {
+            fputs("FAIL [AppWindowMac]: modal sheet filter dropped distinct Finder window: \(filteredFinder.map { $0.id })\n", stderr)
+            return 1
+        }
+        guard DisplayManager.shouldEscalateForceClose(axPressed: false, samePidCount: 1, bundleId: "com.apple.tv", isEdited: false),
+              !DisplayManager.shouldEscalateForceClose(axPressed: false, samePidCount: 1, bundleId: "com.apple.TextEdit", isEdited: true),
+              !DisplayManager.shouldEscalateForceClose(axPressed: true, samePidCount: 1, bundleId: "com.apple.TextEdit", isEdited: false),
+              !DisplayManager.shouldEscalateForceClose(axPressed: false, samePidCount: 1, bundleId: "com.apple.finder", isEdited: false),
+              !DisplayManager.shouldEscalateForceClose(axPressed: false, samePidCount: 2, bundleId: "com.apple.safari", isEdited: false) else {
+            fputs("FAIL [AppWindowMac]: shouldEscalateForceClose guard mismatch\n", stderr)
             return 1
         }
         print("PASS [AppWindowMac]: popup selection, Dock plist parser, display-local sourceRect, proportional resize, and secure_desktop_active verified")

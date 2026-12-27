@@ -4559,6 +4559,7 @@ object FullSpaceSessionController {
                         setManipulationToken("resize:${spec.uriStr}", true)
                         lastStreamResizeMs = 0L
                         onPanelFocused(spec.uriStr)
+                        streamSession.onFullSpaceUserResizeStart()
                     }
                     val nw = ev.newSize.width.coerceIn(MIN_PANEL_M_W, MAX_PANEL_M_W)
                     val nh = ev.newSize.height.coerceIn(MIN_PANEL_M_H, MAX_PANEL_M_H)
@@ -4581,9 +4582,13 @@ object FullSpaceSessionController {
                             setManipulationToken("resize:${spec.uriStr}", false)
                             var finalW = nw
                             var finalH = nh
+                            var appliedPxW = 0
+                            var appliedPxH = 0
+                            var lockedAtEnd = false
                             try {
                                 val aspectLockedNow = ((spec.type == "window" || spec.type == "shell") && !spec.isResizable) ||
                                     MonitorControlPrefs.isAspectLocked(act, spec.type, spec.id, spec.hostKey)
+                                lockedAtEnd = aspectLockedNow
                                 if (!aspectLockedNow) {
                                     val (newPxW, newPxH) = clampPanelPixels(
                                         (nw * PIXELS_PER_METER).roundToInt(),
@@ -4600,6 +4605,8 @@ object FullSpaceSessionController {
                                     )
                                     finalW = alignedSize.width
                                     finalH = alignedSize.height
+                                    appliedPxW = newPxW
+                                    appliedPxH = newPxH
                                     panelEntity.sizeInPixels = IntSize2d(newPxW, newPxH)
                                     panelEntity.size = alignedSize
                                     savedHomeBoundsByUri[spec.uriStr] = newPxW to newPxH
@@ -4635,6 +4642,7 @@ object FullSpaceSessionController {
                             syncReformBounds(movable, resizableRef, finalW, finalH)
                             syncPanelCornerRadius(panelEntity, density)
                             chromeRef?.updateForParentSize(finalW, finalH)
+                            streamSession.onFullSpaceUserResizeEnd(appliedPxW, appliedPxH, lockedAtEnd)
                             panels[spec.uriStr]?.let { e ->
                                 if (imeAnchorTargetUri == spec.uriStr) {
                                     updateImeAnchorPoseFor(e)

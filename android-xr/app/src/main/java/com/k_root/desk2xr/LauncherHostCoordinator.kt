@@ -211,7 +211,7 @@ internal fun LauncherActivity.refreshOnlineHostsQuietly(
                 handleUnexpectedHostDisconnect(lostKey)
             }
             updateHostTabsUi()
-            if (!isManuallyDisconnectedStandby && !isCurrentHostConnected) {
+            if (!isManuallyDisconnectedStandby && !isCurrentHostConnected && connectingHostKey.isEmpty()) {
                 val autoNext = pickFallbackOnlinePairedHost()
                 if (autoNext != null) {
                     connectToHost(autoNext)
@@ -414,6 +414,9 @@ internal fun LauncherActivity.disconnectHostTab(disc: DiscoveredHost) {
     autoKbAttemptedTransportIsUsb.remove(key)
     explicitPhysicalLitHosts.remove(key)
     autoBlackoutInitializedHosts.remove(key)
+    pendingPostUnlockSetupHosts.remove(key)
+    if (connectingHostKey == key) connectingHostKey = ""
+    if (appsIsolationRecheckInFlightHostKey == key) appsIsolationRecheckInFlightHostKey = ""
     if (wasCurrent) {
         closeAllMonitorSettings()
     }
@@ -482,6 +485,9 @@ internal fun LauncherActivity.handleUnexpectedHostDisconnect(lostKey: String) {
     autoKbAttemptedTransportIsUsb.remove(lostKey)
     explicitPhysicalLitHosts.remove(lostKey)
     autoBlackoutInitializedHosts.remove(lostKey)
+    pendingPostUnlockSetupHosts.remove(lostKey)
+    if (connectingHostKey == lostKey) connectingHostKey = ""
+    if (appsIsolationRecheckInFlightHostKey == lostKey) appsIsolationRecheckInFlightHostKey = ""
     if (wasCurrent) {
         closeAllMonitorSettings()
     }
@@ -650,12 +656,10 @@ internal fun LauncherActivity.maybeRunDeferredPostUnlockSetup(hostKey: String) {
                         updateBulkMonitorButton()
                     }
                 }
-                if (hostKey !in autoBlackoutInitializedHosts) {
+                val curSt = postUnlockSt
+                if (curSt != null && !curSt.arOnlyMode && curSt.physicalActiveCount > 0) {
                     autoBlackoutInitializedHosts.add(hostKey)
-                    val curSt = postUnlockSt
-                    if (curSt != null && !curSt.arOnlyMode && curSt.physicalActiveCount > 0 &&
-                        !curSt.physicalBlackout && hostKey !in explicitPhysicalLitHosts
-                    ) {
+                    if (!curSt.physicalBlackout && hostKey !in explicitPhysicalLitHosts) {
                         val blkSt = runCatching {
                             withContext(Dispatchers.IO) {
                                 Desk2XRProtocol.setPhysicalBlackout(ip, port, tok, true)
@@ -710,6 +714,7 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
     }
 
     val reqGen = ++connectHostGeneration
+    connectingHostKey = nextKey
     if (fromStreamFocus) {
         if (nextKey != prevHostKey) {
             displayCanvas.clearThumbnails()
@@ -879,16 +884,16 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
                 if (initiallySecure) {
                     pendingPostUnlockSetupHosts.add(activeHostKey)
                 } else {
-                    autoBlackoutInitializedHosts.add(activeHostKey)
                     val curSt = finalSt
-                    if (curSt != null && !curSt.arOnlyMode && curSt.physicalActiveCount > 0 &&
-                        !curSt.physicalBlackout && activeHostKey !in explicitPhysicalLitHosts
-                    ) {
-                        finalSt = runCatching {
-                            withContext(Dispatchers.IO) {
-                                Desk2XRProtocol.setPhysicalBlackout(activeHost.ip, activeHost.port, activeToken ?: "", true)
-                            }
-                        }.getOrDefault(curSt)
+                    if (curSt != null && !curSt.arOnlyMode && curSt.physicalActiveCount > 0) {
+                        autoBlackoutInitializedHosts.add(activeHostKey)
+                        if (!curSt.physicalBlackout && activeHostKey !in explicitPhysicalLitHosts) {
+                            finalSt = runCatching {
+                                withContext(Dispatchers.IO) {
+                                    Desk2XRProtocol.setPhysicalBlackout(activeHost.ip, activeHost.port, activeToken ?: "", true)
+                                }
+                            }.getOrDefault(curSt)
+                        }
                     }
                 }
             }
@@ -1011,11 +1016,15 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
                 showOnboardingCard(true)
                 statusText.text = errMsg
             }
+        } finally {
+            if (reqGen == connectHostGeneration) {
+                connectingHostKey = ""
+            }
         }
     }
 }
 
-internal fun LauncherActivity.syncSourcesQuietly() {
+internal fun LauncherActivity.syncSourcesQuietly(ensureAppsIsolation: Boolean = false) {
     if (isManuallyDisconnectedStandby && currentHost == null) return
     if (!quietSyncInFlight.compareAndSet(false, true)) return
     scope.launch {
@@ -1070,11 +1079,48 @@ internal fun LauncherActivity.syncSourcesQuietly() {
                 stageMode = wantStage
                 updateStageModeUi()
             }
+            var syncedRes = res
+            var syncedSt = st
+            if (syncedRes.secureDesktopActive && wantStage == "apps") {
+                pendingPostUnlockSetupHosts.add(syncedKey)
+            } else if (ensureAppsIsolation && !syncedRes.secureDesktopActive && wantStage == "apps" &&
+                syncedSt != null && !isBusyTopology && connectingHostKey.isEmpty()
+            ) {
+                val needsArOnly = syncedSt.vddAvailable && !syncedSt.arOnlyMode
+                val needsBlackout = !syncedSt.vddAvailable && !syncedSt.arOnlyMode &&
+                    syncedSt.physicalActiveCount > 0 && !syncedSt.physicalBlackout &&
+                    syncedKey !in explicitPhysicalLitHosts
+                val nowUptime = android.os.SystemClock.uptimeMillis()
+                if ((needsArOnly || needsBlackout) &&
+                    appsIsolationRecheckInFlightHostKey != syncedKey &&
+                    (nowUptime - lastAppsIsolationAttemptMs) >= 5000L
+                ) {
+                    isBusyTopology = true
+                    appsIsolationRecheckInFlightHostKey = syncedKey
+                    lastAppsIsolationAttemptMs = nowUptime
+                    try {
+                        val (isoSt, isoRes) = ensureAppsModeDisplayIsolationSuspend(
+                            activeHost, syncedKey, activeTok, syncedSt
+                        )
+                        if (isoSt != null) syncedSt = isoSt
+                        if (isoRes != null) syncedRes = isoRes
+                    } catch (e: Exception) {
+                        if (isSecureDesktopTopologyError(e.message)) {
+                            pendingPostUnlockSetupHosts.add(syncedKey)
+                        }
+                    } finally {
+                        if (appsIsolationRecheckInFlightHostKey == syncedKey) {
+                            appsIsolationRecheckInFlightHostKey = ""
+                        }
+                        isBusyTopology = false
+                    }
+                }
+            }
             HostStore.upsertHost(prefs, activeHost, activeTok, setAsLast = true)
             upsertOnlineHost(activeHost)
-            lastMonitors = res.monitors
-            recordHostMonitors(activeHost.hostId.ifEmpty { activeHost.ip }, res.monitors)
-            lastSources = res
+            lastMonitors = syncedRes.monitors
+            recordHostMonitors(activeHost.hostId.ifEmpty { activeHost.ip }, syncedRes.monitors)
+            lastSources = syncedRes
             lastConnectedIp = activeHost.ip
             lastSourcesSyncMs = System.currentTimeMillis()
             maybeAutoRestorePcKbForHost(activeHost, activeTok)
@@ -1082,18 +1128,18 @@ internal fun LauncherActivity.syncSourcesQuietly() {
             if (prevIp != activeHost.ip) {
                 StreamWindowRegistry.notifyTransportChanged(currentHostKey(), activeHost.ip, activeTok, activeHost.isUsbWired)
             }
-            StreamWindowRegistry.reconcileWithSources(this@syncSourcesQuietly, currentHostKey(), res)
-            StreamWindowRegistry.notifyHostMonitorLayoutUpdated(currentHostKey(), res.monitors)
-            if (st != null) {
-                lastDisplayState = st
-                updateDisplayControlUi(st)
+            StreamWindowRegistry.reconcileWithSources(this@syncSourcesQuietly, currentHostKey(), syncedRes)
+            StreamWindowRegistry.notifyHostMonitorLayoutUpdated(currentHostKey(), syncedRes.monitors)
+            if (syncedSt != null) {
+                lastDisplayState = syncedSt
+                updateDisplayControlUi(syncedSt)
             }
             syncSettingsCoordinatorSnapshot()
             if (!isHostUpdatePolling && activeHost !== initialHost && activeHost.version.isNotEmpty()) {
                 applyLiveHostUpdateStatus(activeHost.updateStatus, activeHost.hostId.ifEmpty { activeHost.ip })
                 updateHostUpdateBannerUi()
             }
-            renderSources(activeHost.ip, res)
+            renderSources(activeHost.ip, syncedRes)
             updateBulkMonitorButton()
             updateHostSelectorUi(connected = true)
             refreshToggleStates()
@@ -1176,8 +1222,16 @@ internal fun LauncherActivity.startHeartbeatLoop() {
             val ip = h?.ip ?: lastConnectedIp
             val token = currentToken()
             if (ip.isEmpty() || token.isNullOrEmpty()) {
-                if (!isManuallyDisconnectedStandby && HostStore.getLastHost(prefs)?.token != null) {
-                    syncSourcesQuietly()
+                if (!isManuallyDisconnectedStandby && connectingHostKey.isEmpty()) {
+                    val saved = HostStore.getLastHost(prefs)
+                    if (saved != null && !saved.token.isNullOrEmpty()) {
+                        val probed = withContext(Dispatchers.IO) {
+                            HostDiscovery.probeSavedHostFast(saved, 900)
+                        }
+                        if (probed != null && currentHost == null && !isManuallyDisconnectedStandby && connectingHostKey.isEmpty()) {
+                            connectToHost(probed)
+                        }
+                    }
                 }
                 continue
             }
@@ -1213,14 +1267,30 @@ internal fun LauncherActivity.startHeartbeatLoop() {
                 }
             }
             if (pingUpd != null && pingKey.isNotEmpty() && currentHostKey() == pingKey) {
+                val pingSec = pingUpd.secureDesktopActive
+                val pingAr = pingUpd.arOnlyMode
                 val pingBlk = pingUpd.physicalBlackout
+                val curStBefore = lastDisplayState
+                if (pingAr != null && curStBefore != null && curStBefore.arOnlyMode != pingAr) {
+                    val syncedSt = curStBefore.copy(
+                        arOnlyMode = pingAr,
+                        physicalBlackout = pingBlk ?: curStBefore.physicalBlackout,
+                    )
+                    lastDisplayState = syncedSt
+                    updateDisplayControlUi(syncedSt)
+                }
                 if (pingBlk != null) {
                     val curSt = lastDisplayState
                     if (curSt != null && !curSt.arOnlyMode && curSt.physicalActiveCount > 0 &&
                         curSt.physicalBlackout != pingBlk
                     ) {
                         if (!pingBlk) {
-                            explicitPhysicalLitHosts.add(pingKey)
+                            val inAppsWithVdd = resolveStageModeForHost(pingKey) == "apps" && curSt.vddAvailable
+                            if (pingSec != true && curStBefore != null && !curStBefore.arOnlyMode &&
+                                pingAr != true && curStBefore.physicalBlackout && !inAppsWithVdd
+                            ) {
+                                explicitPhysicalLitHosts.add(pingKey)
+                            }
                         } else {
                             explicitPhysicalLitHosts.remove(pingKey)
                         }
@@ -1229,7 +1299,6 @@ internal fun LauncherActivity.startHeartbeatLoop() {
                         updateDisplayControlUi(syncedSt)
                     }
                 }
-                val pingSec = pingUpd.secureDesktopActive
                 if (pingSec != null) {
                     notifyLauncherHostSecureDesktopState(pingSec, lastMonitors, fromLivePush = false)
                 }
@@ -1240,8 +1309,8 @@ internal fun LauncherActivity.startHeartbeatLoop() {
                 if (!isHostUpdatePolling &&
                     (pingUpd.version.isNotEmpty() || pingUpd.updateAvailable || hostUpdateStatus.state != "idle")
                 ) {
-                    if (pingUpd.copy(physicalBlackout = null, secureDesktopActive = null, windowsEpoch = null) !=
-                        hostUpdateStatus.copy(physicalBlackout = null, secureDesktopActive = null, windowsEpoch = null)
+                    if (pingUpd.copy(arOnlyMode = null, physicalBlackout = null, secureDesktopActive = null, windowsEpoch = null) !=
+                        hostUpdateStatus.copy(arOnlyMode = null, physicalBlackout = null, secureDesktopActive = null, windowsEpoch = null)
                     ) {
                         applyLiveHostUpdateStatus(pingUpd, pingKey)
                         updateHostUpdateBannerUi()

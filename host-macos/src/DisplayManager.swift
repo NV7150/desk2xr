@@ -170,15 +170,122 @@ final class DisplayManager: @unchecked Sendable {
         return monitors
     }
 
+    private static let neverTerminateBundleIds: Set<String> = [
+        "com.apple.finder",
+        "com.apple.dock",
+        "com.apple.loginwindow",
+        "com.apple.systemuiserver",
+        "com.apple.controlcenter",
+    ]
+
+    static func filterOutChildModalWindows(
+        _ candidates: [(info: MacWindowInfo, hasTitle: Bool)],
+        standardAxBoundsByPid: [Int32: [CGRect]]
+    ) -> [MacWindowInfo] {
+        func matchAxStandardIndex(rect: CGRect, axList: [CGRect]) -> Int? {
+            var bestIdx: Int? = nil
+            var bestScore = 40.0
+            for (idx, ar) in axList.enumerated() {
+                let score = abs(ar.origin.x - rect.origin.x) +
+                            abs(ar.origin.y - rect.origin.y) +
+                            abs(ar.size.width - rect.size.width) +
+                            abs(ar.size.height - rect.size.height)
+                if score <= bestScore {
+                    bestScore = score
+                    bestIdx = idx
+                }
+            }
+            return bestIdx
+        }
+
+        var result: [MacWindowInfo] = []
+        result.reserveCapacity(candidates.count)
+        for i in candidates.indices {
+            let c = candidates[i]
+            let cRect = CGRect(x: c.info.x, y: c.info.y, width: c.info.width, height: c.info.height)
+            let cArea = cRect.width * cRect.height
+            var nestedBehindParent: MacWindowInfo? = nil
+            if cArea > 0 {
+                for j in (i + 1)..<candidates.count {
+                    let p = candidates[j].info
+                    if p.pid != c.info.pid { continue }
+                    let pRect = CGRect(x: p.x, y: p.y, width: p.width, height: p.height)
+                    let pArea = pRect.width * pRect.height
+                    if pArea <= cArea { continue }
+                    let inter = cRect.intersection(pRect)
+                    if !inter.isNull && (inter.width * inter.height) >= (0.75 * cArea) {
+                        nestedBehindParent = p
+                        break
+                    }
+                }
+            }
+            if let parent = nestedBehindParent {
+                let axList = standardAxBoundsByPid[c.info.pid] ?? []
+                let pRect = CGRect(x: parent.x, y: parent.y, width: parent.width, height: parent.height)
+                if axList.count >= 2,
+                   let ci = matchAxStandardIndex(rect: cRect, axList: axList),
+                   let pi = matchAxStandardIndex(rect: pRect, axList: axList),
+                   ci != pi {
+                    result.append(c.info)
+                }
+                // Otherwise drop modal sheet / child dialog already composited onto parent
+                continue
+            }
+            result.append(c.info)
+        }
+        return result
+    }
+
+    private func collectStandardAxWindowBounds(for pid: Int32) -> [CGRect] {
+        guard AXIsProcessTrusted() else { return [] }
+        let axApp = AXUIElementCreateApplication(pid)
+        var winListRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winListRef) == .success,
+              let axWins = winListRef as? [AXUIElement] else {
+            return []
+        }
+        var out: [CGRect] = []
+        for w in axWins {
+            var modalRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(w, kAXModalAttribute as CFString, &modalRef) == .success,
+               let isModal = modalRef as? Bool, isModal {
+                continue
+            }
+            var subRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(w, kAXSubroleAttribute as CFString, &subRef) == .success,
+               let sub = subRef as? String, sub != kAXStandardWindowSubrole {
+                continue
+            }
+            var posRef: CFTypeRef?
+            var sizeRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &posRef) == .success,
+                  AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                  let pVal = posRef, let sVal = sizeRef,
+                  CFGetTypeID(pVal) == AXValueGetTypeID(),
+                  CFGetTypeID(sVal) == AXValueGetTypeID() else { continue }
+            var pos = CGPoint.zero
+            var sz = CGSize.zero
+            AXValueGetValue(pVal as! AXValue, .cgPoint, &pos)
+            AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
+            if sz.width >= 100 && sz.height >= 80 {
+                out.append(CGRect(origin: pos, size: sz))
+            }
+        }
+        return out
+    }
+
     func enumerateWindows() -> [MacWindowInfo] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
         let myPid = ProcessInfo.processInfo.processIdentifier
-        var result: [MacWindowInfo] = []
+        var rawCandidates: [(info: MacWindowInfo, hasTitle: Bool)] = []
+        var pidCounts: [Int32: Int] = [:]
         for info in list {
             let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
             if layer != 0 { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+            if alpha <= 0.01 { continue }
             let pid = (info[kCGWindowOwnerPID as String] as? Int32) ?? 0
             guard let wid = info[kCGWindowNumber as String] as? UInt32 else { continue }
             let owner = (info[kCGWindowOwnerName as String] as? String) ?? ""
@@ -190,7 +297,7 @@ final class DisplayManager: @unchecked Sendable {
             if rect.width < 120 || rect.height < 80 { continue }
             let title = name.isEmpty ? owner : name
             if title.isEmpty { continue }
-            result.append(MacWindowInfo(
+            let winInfo = MacWindowInfo(
                 id: "win_\(wid)",
                 windowID: CGWindowID(wid),
                 pid: pid,
@@ -200,10 +307,15 @@ final class DisplayManager: @unchecked Sendable {
                 y: Int(rect.origin.y.rounded()),
                 width: Int(rect.size.width.rounded()),
                 height: Int(rect.size.height.rounded())
-            ))
-            if result.count >= 40 { break }
+            )
+            rawCandidates.append((info: winInfo, hasTitle: !name.isEmpty))
+            pidCounts[pid, default: 0] += 1
         }
-        return result
+        var standardAxBoundsByPid: [Int32: [CGRect]] = [:]
+        for (pid, cnt) in pidCounts where cnt >= 2 {
+            standardAxBoundsByPid[pid] = collectStandardAxWindowBounds(for: pid)
+        }
+        return Array(Self.filterOutChildModalWindows(rawCandidates, standardAxBoundsByPid: standardAxBoundsByPid).prefix(40))
     }
 
     func resolveWindow(id: String) -> MacWindowInfo? {
@@ -214,7 +326,11 @@ final class DisplayManager: @unchecked Sendable {
 
     func windowBounds(windowID: CGWindowID) -> CGRect? {
         guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
-              let first = list.first,
+              let first = list.first else {
+            return nil
+        }
+        let isOnScreen = (first[kCGWindowIsOnscreen as String] as? Bool) ?? true
+        guard isOnScreen,
               let bDict = first[kCGWindowBounds as String] as? [String: Any],
               let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary) else {
             return nil
@@ -1041,19 +1157,158 @@ final class DisplayManager: @unchecked Sendable {
         return bestWin
     }
 
+    static func shouldEscalateForceClose(
+        axPressed: Bool,
+        samePidCount: Int,
+        bundleId: String,
+        isEdited: Bool
+    ) -> Bool {
+        guard !axPressed, samePidCount <= 1, !isEdited else { return false }
+        return !neverTerminateBundleIds.contains(bundleId.lowercased())
+    }
+
     func closeWindow(id: String) -> Bool {
-        guard AXIsProcessTrusted(),
-              let win = resolveWindow(id: id),
-              let axWin = findAxWindow(for: win) else {
+        guard let win = resolveWindow(id: id) else {
             return false
         }
-        var btnRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axWin, kAXCloseButtonAttribute as CFString, &btnRef) == .success,
-              let btn = btnRef,
-              CFGetTypeID(btn) == AXUIElementGetTypeID() else {
-            return false
+        let pid = win.pid
+        let samePidCount = enumerateWindows().filter { $0.pid == pid }.count
+        let app = NSRunningApplication(processIdentifier: pid)
+        let bundleId = app?.bundleIdentifier?.lowercased() ?? ""
+
+        let axWin = AXIsProcessTrusted() ? findAxWindow(for: win) : nil
+        var isEdited = false
+        if let aw = axWin {
+            var editedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(aw, "AXEdited" as CFString, &editedRef) == .success,
+               let edited = editedRef as? Bool {
+                isEdited = edited
+            }
         }
-        return AXUIElementPerformAction(btn as! AXUIElement, kAXPressAction as CFString) == .success
+
+        var axPressed = false
+        if let aw = axWin {
+            var btnRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(aw, kAXCloseButtonAttribute as CFString, &btnRef) == .success,
+               let btn = btnRef,
+               CFGetTypeID(btn) == AXUIElementGetTypeID() {
+                var enabledRef: CFTypeRef?
+                let isEnabled: Bool
+                if AXUIElementCopyAttributeValue(btn as! AXUIElement, kAXEnabledAttribute as CFString, &enabledRef) == .success,
+                   let en = enabledRef as? Bool {
+                    isEnabled = en
+                } else {
+                    isEnabled = true
+                }
+                if isEnabled {
+                    axPressed = (AXUIElementPerformAction(btn as! AXUIElement, kAXPressAction as CFString) == .success)
+                }
+            }
+        }
+
+        var isClosed = false
+        if axPressed {
+            for _ in 0..<12 {
+                if windowBounds(windowID: win.windowID) == nil || app?.isTerminated == true {
+                    isClosed = true
+                    break
+                }
+                usleep(30_000)
+            }
+        }
+
+        var didTerminate = false
+        var sheetDismissed = false
+        var didSigTerm = false
+        var didForceTerminate = false
+        if !isClosed {
+            if samePidCount <= 1 && !Self.neverTerminateBundleIds.contains(bundleId) {
+                didTerminate = app?.terminate() ?? false
+                for _ in 0..<12 {
+                    if windowBounds(windowID: win.windowID) == nil || app?.isTerminated == true {
+                        isClosed = true
+                        break
+                    }
+                    usleep(30_000)
+                }
+
+                if !isClosed && !axPressed && !isEdited, let aw = axWin {
+                    var sheetsRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(aw, "AXSheets" as CFString, &sheetsRef) == .success,
+                       let sheets = sheetsRef as? [AXUIElement] {
+                        for sh in sheets {
+                            var cancelRef: CFTypeRef?
+                            if AXUIElementCopyAttributeValue(sh, kAXCancelButtonAttribute as CFString, &cancelRef) == .success,
+                               let cancelBtn = cancelRef,
+                               CFGetTypeID(cancelBtn) == AXUIElementGetTypeID() {
+                                if AXUIElementPerformAction(cancelBtn as! AXUIElement, kAXPressAction as CFString) == .success {
+                                    sheetDismissed = true
+                                }
+                            }
+                        }
+                    }
+                    if sheetDismissed {
+                        usleep(120_000)
+                        _ = app?.terminate()
+                        for _ in 0..<10 {
+                            if windowBounds(windowID: win.windowID) == nil || app?.isTerminated == true {
+                                isClosed = true
+                                break
+                            }
+                            usleep(30_000)
+                        }
+                    }
+                }
+
+                if !isClosed && Self.shouldEscalateForceClose(
+                    axPressed: axPressed,
+                    samePidCount: samePidCount,
+                    bundleId: bundleId,
+                    isEdited: isEdited
+                ) {
+                    didSigTerm = (Darwin.kill(pid, SIGTERM) == 0)
+                    for _ in 0..<10 {
+                        if windowBounds(windowID: win.windowID) == nil || app?.isTerminated == true {
+                            isClosed = true
+                            break
+                        }
+                        usleep(30_000)
+                    }
+                    if !isClosed {
+                        didForceTerminate = app?.forceTerminate() ?? false
+                        for _ in 0..<10 {
+                            if windowBounds(windowID: win.windowID) == nil || app?.isTerminated == true {
+                                isClosed = true
+                                break
+                            }
+                            usleep(30_000)
+                        }
+                    }
+                }
+            } else if samePidCount > 1 {
+                _ = activateAndRaiseWindow(windowID: win.windowID)
+                usleep(40_000)
+                if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0x0D, keyDown: true) {
+                    down.flags = .maskCommand
+                    down.post(tap: .cghidEventTap)
+                }
+                usleep(10_000)
+                if let up = CGEvent(keyboardEventSource: nil, virtualKey: 0x0D, keyDown: false) {
+                    up.flags = .maskCommand
+                    up.post(tap: .cghidEventTap)
+                }
+                for _ in 0..<10 {
+                    if windowBounds(windowID: win.windowID) == nil {
+                        isClosed = true
+                        break
+                    }
+                    usleep(30_000)
+                }
+            }
+        }
+
+        HostLogger.shared.info("[window] close id=\(id) pid=\(pid) bid=\(bundleId) axPressed=\(axPressed) edited=\(isEdited) sheetDismissed=\(sheetDismissed) terminated=\(didTerminate) sigterm=\(didSigTerm) forced=\(didForceTerminate) closed=\(isClosed)")
+        return isClosed
     }
 
     func activateAndRaiseWindow(windowID: CGWindowID) -> Bool {
@@ -1121,10 +1376,8 @@ final class DisplayManager: @unchecked Sendable {
         }
         if w < Double(safeMinW) || h < Double(safeMinH) {
             let up = max(Double(safeMinW) / w, Double(safeMinH) / h)
-            if w * up <= Double(safeMaxW) && h * up <= Double(safeMaxH) {
-                w *= up
-                h *= up
-            }
+            w = min(Double(safeMaxW), w * up)
+            h = min(Double(safeMaxH), h * up)
         }
         let outW = max(safeMinW, min(safeMaxW, Int(w.rounded())))
         let outH = max(safeMinH, min(safeMaxH, Int(h.rounded())))
@@ -1150,17 +1403,44 @@ final class DisplayManager: @unchecked Sendable {
         let center = CGPoint(x: curBounds.midX, y: curBounds.midY)
         let mons = enumerateMonitors()
         let targetMon = mons.first(where: { CGDisplayBounds($0.displayID).contains(center) }) ?? mons.first(where: { $0.isPrimary }) ?? mons.first
+        func visibleWorkArea(for displayID: CGDirectDisplayID, fallbackBounds db: CGRect, isPrimary: Bool) -> CGRect {
+            let resolve: () -> CGRect? = {
+                let mainH = CGDisplayBounds(CGMainDisplayID()).height
+                for scr in NSScreen.screens {
+                    if let num = scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                       CGDirectDisplayID(num.uint32Value) == displayID {
+                        let vf = scr.visibleFrame
+                        let cgRect = CGRect(
+                            x: vf.origin.x,
+                            y: mainH - (vf.origin.y + vf.size.height),
+                            width: vf.size.width,
+                            height: vf.size.height
+                        )
+                        if cgRect.width >= 320 && cgRect.height >= 240 {
+                            return cgRect
+                        }
+                    }
+                }
+                return nil
+            }
+            let found: CGRect? = Thread.isMainThread ? resolve() : DispatchQueue.main.sync(execute: resolve)
+            if let rect = found {
+                return rect
+            }
+            let topPad = isPrimary ? 28.0 : 0.0
+            return CGRect(x: db.origin.x, y: db.origin.y + topPad, width: db.width, height: max(240.0, db.height - topPad))
+        }
+
         let workX: Double
         let workY: Double
         let workW: Int
         let workH: Int
         if let m = targetMon {
-            let db = CGDisplayBounds(m.displayID)
-            let topPad = m.isPrimary ? 28.0 : 0.0
-            workX = db.origin.x
-            workY = db.origin.y + topPad
-            workW = max(320, Int(db.width.rounded()))
-            workH = max(240, Int((db.height - topPad).rounded()))
+            let wa = visibleWorkArea(for: m.displayID, fallbackBounds: CGDisplayBounds(m.displayID), isPrimary: m.isPrimary)
+            workX = wa.origin.x
+            workY = wa.origin.y
+            workW = max(320, Int(wa.width.rounded()))
+            workH = max(240, Int(wa.height.rounded()))
         } else {
             workX = 0
             workY = 28
@@ -1179,59 +1459,87 @@ final class DisplayManager: @unchecked Sendable {
             maxH: workH
         )
 
-        var pos = CGPoint(x: curBounds.origin.x, y: curBounds.origin.y)
-        var posRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axWin, kAXPositionAttribute as CFString, &posRef) == .success,
-           let pVal = posRef, CFGetTypeID(pVal) == AXValueGetTypeID() {
-            AXValueGetValue(pVal as! AXValue, .cgPoint, &pos)
-        }
-        var newX = Double(pos.x)
-        var newY = Double(pos.y)
-        if newX + Double(targetPtW) > workX + Double(workW) {
-            newX = max(workX, workX + Double(workW) - Double(targetPtW))
-        }
-        if newY + Double(targetPtH) > workY + Double(workH) {
-            newY = max(workY, workY + Double(workH) - Double(targetPtH))
-        }
-        if newX < workX { newX = workX }
-        if newY < workY { newY = workY }
-        if abs(newX - Double(pos.x)) >= 1.0 || abs(newY - Double(pos.y)) >= 1.0 {
-            var newPos = CGPoint(x: newX.rounded(), y: newY.rounded())
-            if let pv = AXValueCreate(.cgPoint, &newPos) {
-                _ = AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, pv)
+        func applyAndSettle(_ tw: Int, _ th: Int, from prevBounds: CGRect) -> CGRect {
+            var pos = CGPoint(x: prevBounds.origin.x, y: prevBounds.origin.y)
+            var posRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axWin, kAXPositionAttribute as CFString, &posRef) == .success,
+               let pVal = posRef, CFGetTypeID(pVal) == AXValueGetTypeID() {
+                AXValueGetValue(pVal as! AXValue, .cgPoint, &pos)
             }
-        }
-
-        var newSize = CGSize(width: targetPtW, height: targetPtH)
-        if let sv = AXValueCreate(.cgSize, &newSize) {
-            _ = AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sv)
-        }
-
-        let beforeW = Int(curBounds.width.rounded())
-        let beforeH = Int(curBounds.height.rounded())
-        var after = curBounds
-        var prevAw = beforeW
-        var prevAh = beforeH
-        var stableCount = 0
-        for _ in 0..<8 {
-            usleep(20_000)
-            if let cur = windowBounds(windowID: win.windowID) {
-                after = cur
-                let aw = Int(cur.width.rounded())
-                let ah = Int(cur.height.rounded())
-                if abs(aw - targetPtW) <= 4 && abs(ah - targetPtH) <= 4 {
-                    break
+            var newX = Double(pos.x)
+            var newY = Double(pos.y)
+            if newX + Double(tw) > workX + Double(workW) {
+                newX = max(workX, workX + Double(workW) - Double(tw))
+            }
+            if newY + Double(th) > workY + Double(workH) {
+                newY = max(workY, workY + Double(workH) - Double(th))
+            }
+            if newX < workX { newX = workX }
+            if newY < workY { newY = workY }
+            if abs(newX - Double(pos.x)) >= 1.0 || abs(newY - Double(pos.y)) >= 1.0 {
+                var newPos = CGPoint(x: newX.rounded(), y: newY.rounded())
+                if let pv = AXValueCreate(.cgPoint, &newPos) {
+                    _ = AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, pv)
                 }
-                if aw != beforeW || ah != beforeH {
-                    if aw == prevAw && ah == prevAh {
-                        stableCount += 1
-                        if stableCount >= 1 { break }
-                    } else {
-                        stableCount = 0
+            }
+
+            var newSize = CGSize(width: tw, height: th)
+            if let sv = AXValueCreate(.cgSize, &newSize) {
+                _ = AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sv)
+            }
+
+            let beforeW = Int(prevBounds.width.rounded())
+            let beforeH = Int(prevBounds.height.rounded())
+            var settled = prevBounds
+            var prevAw = beforeW
+            var prevAh = beforeH
+            var stableCount = 0
+            for _ in 0..<8 {
+                usleep(20_000)
+                if let cur = windowBounds(windowID: win.windowID) {
+                    settled = cur
+                    let aw = Int(cur.width.rounded())
+                    let ah = Int(cur.height.rounded())
+                    if abs(aw - tw) <= 4 && abs(ah - th) <= 4 {
+                        break
                     }
+                    if aw != beforeW || ah != beforeH {
+                        if aw == prevAw && ah == prevAh {
+                            stableCount += 1
+                            if stableCount >= 1 { break }
+                        } else {
+                            stableCount = 0
+                        }
+                    }
+                    prevAw = aw
+                    prevAh = ah
                 }
-                prevAw = aw
-                prevAh = ah
+            }
+            return settled
+        }
+
+        var after = applyAndSettle(targetPtW, targetPtH, from: curBounds)
+        let afterW = Int(after.width.rounded())
+        let afterH = Int(after.height.rounded())
+        let clampedMinW = (afterW > targetPtW + 4) ? afterW : 0
+        let clampedMinH = (afterH > targetPtH + 4) ? afterH : 0
+        var finalTargetPtW = targetPtW
+        var finalTargetPtH = targetPtH
+        if clampedMinW > 0 || clampedMinH > 0 {
+            let effMinW = max(min(320, workW), clampedMinW)
+            let effMinH = max(min(240, workH), clampedMinH)
+            let (reTargetW, reTargetH) = Self.computeProportionalWindowTarget(
+                reqW: reqPtW,
+                reqH: reqPtH,
+                minW: effMinW,
+                minH: effMinH,
+                maxW: workW,
+                maxH: workH
+            )
+            if abs(reTargetW - afterW) > 4 || abs(reTargetH - afterH) > 4 {
+                finalTargetPtW = reTargetW
+                finalTargetPtH = reTargetH
+                after = applyAndSettle(reTargetW, reTargetH, from: after)
             }
         }
         let outDims = VideoStreamPipeline.computeWindowCaptureDimensions(
@@ -1240,6 +1548,7 @@ final class DisplayManager: @unchecked Sendable {
             maxEdge: 0
         )
         let changed = (outDims.width != curPxDims.width || outDims.height != curPxDims.height)
+        HostLogger.shared.info("[window] resize id=\(id) req=\(width)x\(height) targetPt=\(finalTargetPtW)x\(finalTargetPtH) clampedMin=\(clampedMinW)x\(clampedMinH) appliedPx=\(outDims.width)x\(outDims.height) changed=\(changed) resizable=\(isResizable)")
         return (true, outDims.width, outDims.height, changed, true, "")
     }
 

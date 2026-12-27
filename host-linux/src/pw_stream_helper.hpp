@@ -1,6 +1,7 @@
 #pragma once
 #include "mutter_backend.hpp"
 #include <pipewire/pipewire.h>
+#include <spa/buffer/meta.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/debug/types.h>
 #include <jpeglib.h>
@@ -13,6 +14,67 @@
 #include <cstring>
 
 namespace d2x {
+
+struct VideoCropRect {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+};
+
+inline VideoCropRect computeClampedVideoCrop(int fullW, int fullH, int rx, int ry, int rw, int rh) {
+    if (fullW <= 0 || fullH <= 0) return {0, 0, 0, 0};
+    int x = std::max(0, rx);
+    int y = std::max(0, ry);
+    if (rw <= 0 || rh <= 0 || x >= fullW || y >= fullH) {
+        return {0, 0, fullW, fullH};
+    }
+    int w = std::min(rw, fullW - x);
+    int h = std::min(rh, fullH - y);
+    if (w <= 0 || h <= 0) return {0, 0, fullW, fullH};
+    return {x, y, w, h};
+}
+
+struct WindowCsdInsets {
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    int frameW = 0;
+    int frameH = 0;
+    int bufW = 0;
+    int bufH = 0;
+};
+
+inline VideoCropRect applyCsdInsetsToVideoCrop(
+    const VideoCropRect& rawCrop,
+    const WindowCsdInsets& csd,
+    int fullW,
+    int fullH
+) {
+    if (rawCrop.w <= 0 || rawCrop.h <= 0) return rawCrop;
+    if (csd.left <= 0 && csd.top <= 0 && csd.right <= 0 && csd.bottom <= 0) return rawCrop;
+    if (csd.bufW <= 0 || csd.bufH <= 0 || csd.frameW <= 0 || csd.frameH <= 0) return rawCrop;
+    if (csd.bufW <= csd.frameW && csd.bufH <= csd.frameH) return rawCrop;
+    const double sx = static_cast<double>(rawCrop.w) / static_cast<double>(csd.bufW);
+    const double sy = static_cast<double>(rawCrop.h) / static_cast<double>(csd.bufH);
+    if (sx < 0.75 || sx > 4.5 || sy < 0.75 || sy > 4.5) return rawCrop;
+    // Snap to nearest quarter-step >= 1.0 so an already-cropped frame_rect (sx < 1.0) is never misidentified as scaled buffer_rect.
+    const double scale = std::max(1.0, std::round(0.5 * (sx + sy) * 4.0) / 4.0);
+    const int expBufW = static_cast<int>(std::round(csd.bufW * scale));
+    const int expBufH = static_cast<int>(std::round(csd.bufH * scale));
+    if (std::abs(rawCrop.w - expBufW) > 4 || std::abs(rawCrop.h - expBufH) > 4) {
+        return rawCrop;
+    }
+    const int il = static_cast<int>(std::round(csd.left * scale));
+    const int it = static_cast<int>(std::round(csd.top * scale));
+    const int ir = static_cast<int>(std::round(csd.right * scale));
+    const int ib = static_cast<int>(std::round(csd.bottom * scale));
+    const int newW = rawCrop.w - il - ir;
+    const int newH = rawCrop.h - it - ib;
+    if (newW < 64 || newH < 64) return rawCrop;
+    return computeClampedVideoCrop(fullW, fullH, rawCrop.x + il, rawCrop.y + it, newW, newH);
+}
 
 inline std::vector<uint8_t> encodeFrameToJpeg(const RawFrame& frame, int maxW, int quality = 75) {
     if (frame.width <= 0 || frame.height <= 0 || frame.pixels.empty()) return {};
@@ -92,11 +154,30 @@ struct PipeWireCaptureStream {
     std::mutex frameMu;
     std::condition_variable frameCv;
     RawFrame latestFrame;
+    int cropX = 0;
+    int cropY = 0;
+    int cropW = 0;
+    int cropH = 0;
+    int loggedCropX = -1;
+    int loggedCropY = -1;
+    int loggedCropW = -1;
+    int loggedCropH = -1;
+    WindowCsdInsets csdInsets{};
+    std::function<std::optional<WindowCsdInsets>()> refreshCsdFn;
+    int lastRefreshedRawW = -1;
+    int lastRefreshedRawH = -1;
+    uint64_t lastCsdRefreshUs = 0;
     uint64_t nextSubId = 1;
     std::unordered_map<uint64_t, FrameCallback> subscribers;
     std::atomic<bool> streamDead{false};
     std::atomic<bool> sawStreaming{false};
+    std::atomic<bool> stopping{false};
     std::atomic<uint64_t> frameCount{0};
+
+    void setCsdInsets(const WindowCsdInsets& csd) {
+        std::lock_guard<std::mutex> lk(frameMu);
+        csdInsets = csd;
+    }
 
     bool isDead() const { return streamDead.load(std::memory_order_acquire); }
     void markDead() { streamDead.store(true, std::memory_order_release); }
@@ -124,16 +205,24 @@ struct PipeWireCaptureStream {
         if (spa_format_video_raw_parse(param, &self->videoFormat) < 0) return;
         self->hasFormat = true;
 
-        uint8_t paramsBuf[512];
+        uint8_t paramsBuf[1024];
         struct spa_pod_builder b = SPA_POD_BUILDER_INIT(paramsBuf, sizeof(paramsBuf));
-        const struct spa_pod* bufParam = static_cast<const struct spa_pod*>(
+        const struct spa_pod* params[2];
+        params[0] = static_cast<const struct spa_pod*>(
             spa_pod_builder_add_object(
                 &b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
                 SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(3, 2, 8),
                 SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr))
             )
         );
-        pw_stream_update_params(self->stream, &bufParam, 1);
+        params[1] = static_cast<const struct spa_pod*>(
+            spa_pod_builder_add_object(
+                &b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+                SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoCrop),
+                SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_region))
+            )
+        );
+        pw_stream_update_params(self->stream, params, 2);
     }
 
     static void onProcess(void* userdata) {
@@ -167,25 +256,111 @@ struct PipeWireCaptureStream {
                 }
             }
 
-            int w = static_cast<int>(self->videoFormat.size.width);
-            int h = static_cast<int>(self->videoFormat.size.height);
-            if (srcPtr && w > 0 && h > 0 && stride >= w * 4) {
-                size_t needed = static_cast<size_t>(stride) * static_cast<size_t>(h);
+            int fullW = static_cast<int>(self->videoFormat.size.width);
+            int fullH = static_cast<int>(self->videoFormat.size.height);
+            if (srcPtr && fullW > 0 && fullH > 0 && stride >= fullW * 4) {
+                size_t needed = static_cast<size_t>(stride) * static_cast<size_t>(fullH);
                 if (sz >= needed || (mapLen >= offset + needed)) {
+                    VideoCropRect rawCr{0, 0, fullW, fullH};
+                    if (auto* cropMeta = static_cast<struct spa_meta_region*>(
+                            spa_buffer_find_meta_data(buf, SPA_META_VideoCrop, sizeof(struct spa_meta_region)))) {
+                        if (spa_meta_region_is_valid(cropMeta) &&
+                            cropMeta->region.size.width > 0 && cropMeta->region.size.height > 0) {
+                            rawCr = computeClampedVideoCrop(
+                                fullW, fullH,
+                                cropMeta->region.position.x,
+                                cropMeta->region.position.y,
+                                static_cast<int>(cropMeta->region.size.width),
+                                static_cast<int>(cropMeta->region.size.height)
+                            );
+                        }
+                    }
+
+                    WindowCsdInsets csd{};
+                    bool needCsdRefresh = false;
+                    {
+                        std::lock_guard<std::mutex> lk(self->frameMu);
+                        csd = self->csdInsets;
+                        if (self->refreshCsdFn && !self->stopping.load(std::memory_order_acquire) &&
+                            (rawCr.w != self->lastRefreshedRawW || rawCr.h != self->lastRefreshedRawH)) {
+                            const uint64_t nowUs = monotonicUs();
+                            if (nowUs - self->lastCsdRefreshUs >= 30000ULL) {
+                                self->lastCsdRefreshUs = nowUs;
+                                needCsdRefresh = true;
+                            }
+                        }
+                    }
+                    if (needCsdRefresh) {
+                        auto fresh = self->refreshCsdFn();
+                        if (fresh) {
+                            csd = *fresh;
+                            std::lock_guard<std::mutex> lk(self->frameMu);
+                            self->csdInsets = *fresh;
+                            auto matchesAtQuarterScale = [&](int targetW, int targetH) -> bool {
+                                if (targetW <= 0 || targetH <= 0) return false;
+                                const double sx = static_cast<double>(rawCr.w) / static_cast<double>(targetW);
+                                const double sy = static_cast<double>(rawCr.h) / static_cast<double>(targetH);
+                                const double scale = std::max(1.0, std::round(0.5 * (sx + sy) * 4.0) / 4.0);
+                                const int expW = static_cast<int>(std::round(targetW * scale));
+                                const int expH = static_cast<int>(std::round(targetH * scale));
+                                return std::abs(rawCr.w - expW) <= 6 && std::abs(rawCr.h - expH) <= 6;
+                            };
+                            if (matchesAtQuarterScale(fresh->bufW, fresh->bufH) ||
+                                matchesAtQuarterScale(fresh->frameW, fresh->frameH)) {
+                                self->lastRefreshedRawW = rawCr.w;
+                                self->lastRefreshedRawH = rawCr.h;
+                            }
+                        }
+                    }
+                    VideoCropRect cr = applyCsdInsetsToVideoCrop(rawCr, csd, fullW, fullH);
+
+                    const bool isCropped = (cr.x != 0 || cr.y != 0 || cr.w != fullW || cr.h != fullH);
                     RawFrame frame;
-                    frame.width = w;
-                    frame.height = h;
-                    frame.stride = stride;
+                    frame.width = cr.w;
+                    frame.height = cr.h;
                     frame.isRgbOrder = (self->videoFormat.format == SPA_VIDEO_FORMAT_RGBx ||
                                         self->videoFormat.format == SPA_VIDEO_FORMAT_RGBA);
                     frame.timestampUs = monotonicUs();
-                    frame.pixels.assign(srcPtr, srcPtr + needed);
+                    if (isCropped) {
+                        frame.stride = cr.w * 4;
+                        frame.pixels.resize(static_cast<size_t>(frame.stride) * static_cast<size_t>(cr.h));
+                        const size_t rowBytes = static_cast<size_t>(cr.w) * 4;
+                        for (int row = 0; row < cr.h; ++row) {
+                            const uint8_t* sRow = srcPtr + static_cast<size_t>(cr.y + row) * static_cast<size_t>(stride) + static_cast<size_t>(cr.x) * 4;
+                            uint8_t* dRow = frame.pixels.data() + static_cast<size_t>(row) * rowBytes;
+                            std::memcpy(dRow, sRow, rowBytes);
+                        }
+                    } else {
+                        frame.stride = stride;
+                        frame.pixels.assign(srcPtr, srcPtr + needed);
+                    }
 
+                    bool shouldLogCrop = false;
                     std::vector<FrameCallback> cbs;
                     {
                         std::lock_guard<std::mutex> lk(self->frameMu);
                         self->latestFrame = frame;
+                        self->cropX = cr.x;
+                        self->cropY = cr.y;
+                        self->cropW = cr.w;
+                        self->cropH = cr.h;
+                        if (isCropped && (cr.x != self->loggedCropX || cr.y != self->loggedCropY ||
+                                          cr.w != self->loggedCropW || cr.h != self->loggedCropH)) {
+                            self->loggedCropX = cr.x;
+                            self->loggedCropY = cr.y;
+                            self->loggedCropW = cr.w;
+                            self->loggedCropH = cr.h;
+                            shouldLogCrop = true;
+                        }
                         for (const auto& kv : self->subscribers) cbs.push_back(kv.second);
+                    }
+                    if (shouldLogCrop) {
+                        HostLogger::shared().info(
+                            "[pw] VideoCrop node=" + std::to_string(self->nodeId) +
+                            " full=" + std::to_string(fullW) + "x" + std::to_string(fullH) +
+                            " crop=" + std::to_string(cr.x) + "," + std::to_string(cr.y) +
+                            " " + std::to_string(cr.w) + "x" + std::to_string(cr.h)
+                        );
                     }
                     self->frameCount.fetch_add(1, std::memory_order_relaxed);
                     self->frameCv.notify_all();
@@ -309,6 +484,7 @@ struct PipeWireCaptureStream {
     }
 
     void stop() {
+        stopping.store(true, std::memory_order_release);
         if (loop) {
             pw_thread_loop_lock(loop);
             if (stream) {

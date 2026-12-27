@@ -1313,6 +1313,10 @@ final class Desk2XRHttpServer: @unchecked Sendable {
 
         HostLogger.shared.info("[stream] START target=\(streamLabel) (\(clientIp)) proto=\(useProtoV2 ? "v2" : "v1") enc=\(encEnabled ? "aes256gcm" : "plain") codec=\(useHevc ? (use10Bit ? "HEVC10" : "HEVC") : "H264") \(encSize.0)x\(encSize.1) @ \(fpsReq)fps \(brReq)bps")
 
+        if isSecure || cachedSecureLocked {
+            InputInjector.declareUserActivityAsync(minIntervalMs: 0)
+        }
+
         discovery?.registerUdpTarget(udpTarget)
         sessionsLock.lock()
         activeStopClosures[sessionId] = markDead
