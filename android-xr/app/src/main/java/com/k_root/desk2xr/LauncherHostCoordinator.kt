@@ -766,7 +766,14 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
             }
             if (reqGen != connectHostGeneration) return@launch
             val activeHostKey = activeHost.hostId.ifEmpty { activeHost.ip }
-            val hostStageMode = resolveStageModeForHost(activeHostKey)
+            var hostStageMode = resolveStageModeForHost(activeHostKey)
+            if (!hasExplicitStageModeForHost(activeHostKey) &&
+                st != null && !st.vddAvailable &&
+                (res.windows.isNotEmpty() || res.shellTaskbar?.items?.any { it.kind == "app" } == true)
+            ) {
+                hostStageMode = "apps"
+                stageModeByHost[activeHostKey] = "apps"
+            }
             if (stageMode != hostStageMode) {
                 stageMode = hostStageMode
                 updateStageModeUi()

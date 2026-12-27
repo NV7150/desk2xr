@@ -62,6 +62,10 @@ import kotlin.math.roundToInt
 import android.content.Context.CLIPBOARD_SERVICE
 import android.content.Context.INPUT_METHOD_SERVICE
 
+internal fun LauncherActivity.hasExplicitStageModeForHost(hostKey: String): Boolean {
+    return hostKey.isNotEmpty() && prefs.contains("stage_mode_$hostKey")
+}
+
 internal fun LauncherActivity.resolveStageModeForHost(hostKey: String): String {
     if (hostKey.isEmpty()) return "monitors"
     stageModeByHost[hostKey]?.let { cached ->
@@ -498,7 +502,7 @@ internal fun LauncherActivity.syncEmbeddedTaskbarDockState() {
         h != null &&
         ip.isNotEmpty() &&
         tok.isNotEmpty() &&
-        tb?.available == true
+        tb?.dockStreamAvailable == true
     val isPoppedOut = shouldShow && hKey.isNotEmpty() &&
         StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hKey, "shell", "taskbar"))
 

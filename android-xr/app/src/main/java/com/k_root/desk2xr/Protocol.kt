@@ -200,6 +200,7 @@ data class ShellTaskbarInfo(
     val flyoutRight: Int = 0,
     val flyoutBottom: Int = 0,
     val items: List<ShellTaskbarItem> = emptyList(),
+    val dockStreamAvailable: Boolean = true,
 )
 
 data class TaskbarJumpListItem(
@@ -650,44 +651,47 @@ object Desk2XRProtocol {
             val fgWinId = root.optString("foreground_window_id", "")
             val secureDesktopActive = root.optBoolean("secure_desktop_active", false)
             val tbObj = root.optJSONObject("shell_taskbar")
-            val shellTaskbar = if (tbObj != null && tbObj.optBoolean("available", false)) {
+            val shellTaskbar = if (tbObj != null) {
+                val avail = tbObj.optBoolean("available", false)
                 val tbW = tbObj.optInt("width", 0)
                 val tbH = tbObj.optInt("height", 0)
-                if (tbW > 0 && tbH > 0) {
+                val itemsList = mutableListOf<ShellTaskbarItem>()
+                val iArr = tbObj.optJSONArray("items")
+                if (iArr != null) {
+                    for (idx in 0 until iArr.length()) {
+                        val io = iArr.optJSONObject(idx) ?: continue
+                        val wIds = mutableListOf<String>()
+                        val wiArr = io.optJSONArray("window_ids")
+                        if (wiArr != null) {
+                            for (j in 0 until wiArr.length()) {
+                                val wid = wiArr.optString(j, "")
+                                if (wid.isNotEmpty()) wIds.add(wid)
+                            }
+                        }
+                        val isRunning = io.optBoolean("running", false)
+                        itemsList.add(
+                            ShellTaskbarItem(
+                                kind = io.optString("kind", "app"),
+                                appId = io.optString("app_id", ""),
+                                name = io.optString("name", ""),
+                                cx = io.optInt("cx", 0),
+                                cy = io.optInt("cy", 0),
+                                running = isRunning,
+                                windowIds = wIds,
+                                pinned = io.optBoolean("pinned", !isRunning),
+                            )
+                        )
+                    }
+                }
+                val hasDockDims = avail && tbW > 0 && tbH > 0
+                val dockStreamAvail = tbObj.optBoolean("dock_stream_available", hasDockDims)
+                if (hasDockDims || itemsList.isNotEmpty()) {
                     val trayL = tbObj.optInt("tray_left", 0)
                     val trayT = tbObj.optInt("tray_top", (tbH - 48).coerceAtLeast(0))
                     val trayR = tbObj.optInt("tray_right", tbW)
                     val trayB = tbObj.optInt("tray_bottom", tbH)
-                    val itemsList = mutableListOf<ShellTaskbarItem>()
-                    val iArr = tbObj.optJSONArray("items")
-                    if (iArr != null) {
-                        for (idx in 0 until iArr.length()) {
-                            val io = iArr.optJSONObject(idx) ?: continue
-                            val wIds = mutableListOf<String>()
-                            val wiArr = io.optJSONArray("window_ids")
-                            if (wiArr != null) {
-                                for (j in 0 until wiArr.length()) {
-                                    val wid = wiArr.optString(j, "")
-                                    if (wid.isNotEmpty()) wIds.add(wid)
-                                }
-                            }
-                            val isRunning = io.optBoolean("running", false)
-                            itemsList.add(
-                                ShellTaskbarItem(
-                                    kind = io.optString("kind", "app"),
-                                    appId = io.optString("app_id", ""),
-                                    name = io.optString("name", ""),
-                                    cx = io.optInt("cx", 0),
-                                    cy = io.optInt("cy", 0),
-                                    running = isRunning,
-                                    windowIds = wIds,
-                                    pinned = io.optBoolean("pinned", !isRunning),
-                                )
-                            )
-                        }
-                    }
                     ShellTaskbarInfo(
-                        available = true,
+                        available = avail,
                         monitorId = tbObj.optString("monitor_id", ""),
                         width = tbW,
                         height = tbH,
@@ -705,6 +709,7 @@ object Desk2XRProtocol {
                         flyoutRight = tbObj.optInt("flyout_right", 0),
                         flyoutBottom = tbObj.optInt("flyout_bottom", 0),
                         items = itemsList,
+                        dockStreamAvailable = dockStreamAvail,
                     )
                 } else null
             } else null
