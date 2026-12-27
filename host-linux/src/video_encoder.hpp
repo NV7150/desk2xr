@@ -32,7 +32,8 @@ public:
         bool useHevc,
         int maxEdge,
         OnFrameFn onFrame,
-        OnErrorFn onError
+        OnErrorFn onError,
+        bool isWindow = false
     );
     ~VideoStreamPipeline();
 
@@ -58,6 +59,7 @@ private:
     std::atomic<bool> bgThrottled_{false};
     bool useHevc_;
     int maxEdge_;
+    bool isWindow_ = false;
     OnFrameFn onFrame_;
     OnErrorFn onError_;
 

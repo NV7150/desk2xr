@@ -274,13 +274,14 @@ struct FfmpegEncoderState {
 
 VideoStreamPipeline::VideoStreamPipeline(
     std::string monitorId, int fps, int bitrate, bool useHevc, int maxEdge,
-    OnFrameFn onFrame, OnErrorFn onError
+    OnFrameFn onFrame, OnErrorFn onError, bool isWindow
 )
     : monitorId_(std::move(monitorId)),
       targetFps_(std::clamp(fps, 15, 120)),
       targetBitrate_(std::clamp(bitrate, 1500000, 120000000)),
       useHevc_(useHevc),
       maxEdge_(maxEdge),
+      isWindow_(isWindow),
       onFrame_(std::move(onFrame)),
       onError_(std::move(onError)) {
     lastUserInputUs_.store(monotonicUs());
@@ -336,21 +337,19 @@ bool VideoStreamPipeline::start(int* outWidth, int* outHeight) {
     if (running_.load()) return true;
 
     int capW = 0, capH = 0;
-    subId_ = MutterDisplayManager::shared().subscribeMonitorFrames(
-        monitorId_,
-        [this](const RawFrame& f) {
-            {
-                std::lock_guard<std::mutex> lk(frameMu_);
-                pendingFrame_ = f;
-                hasNewFrame_ = true;
-            }
-            frameCv_.notify_one();
-        },
-        &capW,
-        &capH
-    );
+    auto frameCb = [this](const RawFrame& f) {
+        {
+            std::lock_guard<std::mutex> lk(frameMu_);
+            pendingFrame_ = f;
+            hasNewFrame_ = true;
+        }
+        frameCv_.notify_one();
+    };
+    subId_ = isWindow_
+        ? MutterDisplayManager::shared().subscribeWindowFrames(monitorId_, frameCb, &capW, &capH)
+        : MutterDisplayManager::shared().subscribeMonitorFrames(monitorId_, frameCb, &capW, &capH);
     if (subId_ == 0) {
-        if (onError_) onError_("Failed to subscribe to monitor PipeWire stream");
+        if (onError_) onError_(isWindow_ ? "Failed to subscribe to window PipeWire stream" : "Failed to subscribe to monitor PipeWire stream");
         return false;
     }
 
@@ -369,7 +368,11 @@ bool VideoStreamPipeline::start(int* outWidth, int* outHeight) {
 void VideoStreamPipeline::stop() {
     bool was = running_.exchange(false);
     if (subId_ != 0) {
-        MutterDisplayManager::shared().unsubscribeMonitorFrames(monitorId_, subId_);
+        if (isWindow_) {
+            MutterDisplayManager::shared().unsubscribeWindowFrames(monitorId_, subId_);
+        } else {
+            MutterDisplayManager::shared().unsubscribeMonitorFrames(monitorId_, subId_);
+        }
         subId_ = 0;
     }
     frameCv_.notify_all();

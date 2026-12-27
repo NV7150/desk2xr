@@ -857,6 +857,33 @@ int runE2eTest() {
 
     std::printf("PASS [E2ELiveHarness]: /xr_view push (H.264+lang+stereo+mic), POST /mixer, JPEG(%zuB), MPEG-TS, WAV(peak=%d), live MCP(rms=%.1fdBFS), reverse STAT/IDR, and 2-track fMP4(%zuB) verified\n",
                 jpgRes.second.size(), maxAbsPcm, mcpRms, mp4Bytes.size());
+
+    // App Window ShellBridge parser, favorites enumeration, and sourcesJson contract test
+    {
+        std::vector<LinuxWindowInfo> parsedWins;
+        std::string fgId;
+        const std::string sampleJson =
+            R"({"foreground_window_id":"win_42","windows":[{"id":"win_42","window_id":42,"title":"Editor","process":"code","desktop_id":"code.desktop","x":10,"y":20,"width":1200,"height":800,"minimized":false,"resizable":true,"focused":true},{"id":"win_99","window_id":99,"title":"Files","process":"org.gnome.Nautilus","desktop_id":"org.gnome.Nautilus.desktop","x":50,"y":60,"width":900,"height":600,"minimized":true,"resizable":true,"focused":false}]})";
+        bool okParse = parseShellBridgeWindowsJson(sampleJson, parsedWins, fgId);
+        if (!okParse || parsedWins.size() != 2 || fgId != "win_42" ||
+            parsedWins[0].windowId != 42 || parsedWins[1].windowId != 99 ||
+            !parsedWins[1].minimized || parsedWins[0].desktopId != "code.desktop") {
+            std::fprintf(stderr, "FAIL [app_window]: parseShellBridgeWindowsJson mismatch (ok=%d sz=%zu fg=%s)\n",
+                         okParse ? 1 : 0, parsedWins.size(), fgId.c_str());
+            return 1;
+        }
+        auto favs = enumerateGnomeFavoriteApps();
+        std::string srcJson = MutterDisplayManager::shared().sourcesJson();
+        if (srcJson.find("\"windows\":[") == std::string::npos ||
+            srcJson.find("\"foreground_window_id\"") == std::string::npos ||
+            srcJson.find("\"shell_taskbar\":{") == std::string::npos ||
+            srcJson.find("\"dock_stream_available\":false") == std::string::npos) {
+            std::fprintf(stderr, "FAIL [app_window]: sourcesJson contract missing fields: %s\n", srcJson.c_str());
+            return 1;
+        }
+        std::printf("PASS [app_window]: ShellBridge JSON parser, favorites(%zu), and sourcesJson dock_stream_available=false verified\n",
+                    favs.size());
+    }
     return 0;
 }
 

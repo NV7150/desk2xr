@@ -1322,6 +1322,15 @@ void MutterDisplayManager::handleScreenCastStreamClosed(const std::string& strea
                 kv.second->markDead();
             }
         }
+        for (auto it = dm.windowStreams_.begin(); it != dm.windowStreams_.end(); ) {
+            if (it->second && it->second->streamObjPath == streamPath) {
+                it->second->markDead();
+                it->second->stop();
+                it = dm.windowStreams_.erase(it);
+            } else {
+                ++it;
+            }
+        }
         dm.refreshPhysicalStreamsLocked();
     }).detach();
 }
@@ -1468,6 +1477,191 @@ std::optional<LinuxMonitorInfo> MutterDisplayManager::resolveDisplay(const std::
     return std::nullopt;
 }
 
+std::vector<LinuxWindowInfo> MutterDisplayManager::enumerateWindows(std::string* outForegroundId) {
+    if (outForegroundId) outForegroundId->clear();
+    GDBusConnection* conn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!initialized_.load() && !initLocked()) return {};
+        conn = static_cast<GDBusConnection*>(dbusConn_);
+    }
+    if (!conn) return {};
+
+    GError* err = nullptr;
+    GVariant* res = g_dbus_connection_call_sync(
+        conn,
+        "io.github.torch_katsuragi.Desk2XR.ShellBridge",
+        "/io/github/torch_katsuragi/Desk2XR/ShellBridge",
+        "io.github.torch_katsuragi.Desk2XR.ShellBridge",
+        "ListWindows",
+        nullptr,
+        G_VARIANT_TYPE("(s)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        400,
+        nullptr,
+        &err
+    );
+    if (!res) {
+        if (err) g_error_free(err);
+        return {};
+    }
+    const gchar* jsonC = nullptr;
+    g_variant_get(res, "(&s)", &jsonC);
+    std::string json = jsonC ? jsonC : "";
+    g_variant_unref(res);
+
+    std::vector<LinuxWindowInfo> wins;
+    std::string fgId;
+    parseShellBridgeWindowsJson(json, wins, fgId);
+    if (outForegroundId) *outForegroundId = fgId;
+    return wins;
+}
+
+std::optional<LinuxWindowInfo> MutterDisplayManager::resolveWindow(const std::string& id) {
+    if (id.empty()) return std::nullopt;
+    auto wins = enumerateWindows();
+    for (const auto& w : wins) {
+        if (w.id == id || std::to_string(w.windowId) == id) return w;
+    }
+    return std::nullopt;
+}
+
+bool MutterDisplayManager::activateWindow(const std::string& id) {
+    auto winOpt = resolveWindow(id);
+    uint64_t wid = winOpt ? winOpt->windowId : 0;
+    if (wid == 0 && id.rfind("win_", 0) == 0) {
+        wid = std::strtoull(id.c_str() + 4, nullptr, 10);
+    }
+    if (wid == 0) return false;
+    GDBusConnection* conn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        conn = static_cast<GDBusConnection*>(dbusConn_);
+    }
+    if (!conn) return false;
+    GError* err = nullptr;
+    GVariant* res = g_dbus_connection_call_sync(
+        conn,
+        "io.github.torch_katsuragi.Desk2XR.ShellBridge",
+        "/io/github/torch_katsuragi/Desk2XR/ShellBridge",
+        "io.github.torch_katsuragi.Desk2XR.ShellBridge",
+        "ActivateWindow",
+        g_variant_new("(t)", wid),
+        G_VARIANT_TYPE("(b)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        400,
+        nullptr,
+        &err
+    );
+    if (!res) {
+        if (err) g_error_free(err);
+        return false;
+    }
+    gboolean ok = FALSE;
+    g_variant_get(res, "(b)", &ok);
+    g_variant_unref(res);
+    return ok != FALSE;
+}
+
+void MutterDisplayManager::activateWindowThrottled(const std::string& id) {
+    if (id.empty()) return;
+    uint64_t now = monotonicUs();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (id == lastActivateWindowId_ && (now - lastActivateUs_) < 150000ULL) {
+            return;
+        }
+        lastActivateWindowId_ = id;
+        lastActivateUs_ = now;
+    }
+    std::thread([id]() {
+        MutterDisplayManager::shared().activateWindow(id);
+    }).detach();
+}
+
+bool MutterDisplayManager::closeWindow(const std::string& id) {
+    auto winOpt = resolveWindow(id);
+    uint64_t wid = winOpt ? winOpt->windowId : 0;
+    if (wid == 0 && id.rfind("win_", 0) == 0) {
+        wid = std::strtoull(id.c_str() + 4, nullptr, 10);
+    }
+    if (wid == 0) return false;
+    GDBusConnection* conn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        conn = static_cast<GDBusConnection*>(dbusConn_);
+    }
+    if (!conn) return false;
+    GError* err = nullptr;
+    GVariant* res = g_dbus_connection_call_sync(
+        conn,
+        "io.github.torch_katsuragi.Desk2XR.ShellBridge",
+        "/io/github/torch_katsuragi/Desk2XR/ShellBridge",
+        "io.github.torch_katsuragi.Desk2XR.ShellBridge",
+        "CloseWindow",
+        g_variant_new("(t)", wid),
+        G_VARIANT_TYPE("(b)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        500,
+        nullptr,
+        &err
+    );
+    if (!res) {
+        if (err) g_error_free(err);
+        return false;
+    }
+    gboolean ok = FALSE;
+    g_variant_get(res, "(b)", &ok);
+    g_variant_unref(res);
+    return ok != FALSE;
+}
+
+MutterDisplayManager::ResizeWindowResult MutterDisplayManager::resizeWindow(const std::string& id, int width, int height) {
+    ResizeWindowResult out;
+    auto winOpt = resolveWindow(id);
+    if (!winOpt) return out;
+    out.appliedW = winOpt->width;
+    out.appliedH = winOpt->height;
+    out.resizable = winOpt->resizable;
+    GDBusConnection* conn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        conn = static_cast<GDBusConnection*>(dbusConn_);
+    }
+    if (!conn) return out;
+    int tw = std::clamp(width, 320, 3840);
+    int th = std::clamp(height, 240, 2160);
+    GError* err = nullptr;
+    GVariant* res = g_dbus_connection_call_sync(
+        conn,
+        "io.github.torch_katsuragi.Desk2XR.ShellBridge",
+        "/io/github/torch_katsuragi/Desk2XR/ShellBridge",
+        "io.github.torch_katsuragi.Desk2XR.ShellBridge",
+        "ResizeWindow",
+        g_variant_new("(tii)", winOpt->windowId, tw, th),
+        G_VARIANT_TYPE("(bii)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        600,
+        nullptr,
+        &err
+    );
+    if (!res) {
+        if (err) g_error_free(err);
+        return out;
+    }
+    gboolean ok = FALSE;
+    gint aw = 0, ah = 0;
+    g_variant_get(res, "(bii)", &ok, &aw, &ah);
+    g_variant_unref(res);
+    out.ok = (ok != FALSE);
+    if (aw > 0 && ah > 0) {
+        out.changed = (aw != winOpt->width || ah != winOpt->height);
+        out.appliedW = aw;
+        out.appliedH = ah;
+    }
+    return out;
+}
+
 std::string MutterDisplayManager::sourcesJson() {
     auto allMons = enumerateMonitors();
     bool ar = isArOnlyMode();
@@ -1493,7 +1687,71 @@ std::string MutterDisplayManager::sourcesJson() {
                  "\"is_virtual\":" + std::string(m.isVirtual ? "true" : "false") +
                  "}";
     }
-    return "{\"monitors\":[" + items + "],\"windows\":[]}";
+
+    std::string fgId;
+    auto wins = enumerateWindows(&fgId);
+    std::string winItems;
+    for (size_t i = 0; i < wins.size(); ++i) {
+        if (i > 0) winItems += ",";
+        const auto& w = wins[i];
+        winItems += "{"
+                    "\"id\":\"" + jsonEscape(w.id) + "\","
+                    "\"title\":\"" + jsonEscape(w.title) + "\","
+                    "\"process\":\"" + jsonEscape(w.process) + "\","
+                    "\"x\":" + std::to_string(w.x) + ","
+                    "\"y\":" + std::to_string(w.y) + ","
+                    "\"width\":" + std::to_string(w.width) + ","
+                    "\"height\":" + std::to_string(w.height) + ","
+                    "\"minimized\":" + std::string(w.minimized ? "true" : "false") + ","
+                    "\"resizable\":" + std::string(w.resizable ? "true" : "false") +
+                    "}";
+    }
+
+    auto favApps = enumerateGnomeFavoriteApps();
+    std::string tbItems;
+    for (size_t i = 0; i < favApps.size(); ++i) {
+        if (i > 0) tbItems += ",";
+        const auto& app = favApps[i];
+        std::string appIdLower = detail_apps::toLowerCopy(app.appId);
+        std::string wmLower = detail_apps::toLowerCopy(app.wmClass);
+        std::string nameLower = detail_apps::toLowerCopy(app.name);
+        std::vector<std::string> matchedWinIds;
+        for (const auto& w : wins) {
+            std::string wd = detail_apps::toLowerCopy(w.desktopId);
+            std::string wp = detail_apps::toLowerCopy(w.process);
+            bool match = (!wd.empty() && wd == appIdLower) ||
+                         (!wmLower.empty() && wp == wmLower) ||
+                         (!nameLower.empty() && wp == nameLower);
+            if (match) matchedWinIds.push_back(w.id);
+        }
+        std::string widArr;
+        for (size_t j = 0; j < matchedWinIds.size(); ++j) {
+            if (j > 0) widArr += ",";
+            widArr += "\"" + jsonEscape(matchedWinIds[j]) + "\"";
+        }
+        tbItems += "{"
+                   "\"kind\":\"app\","
+                   "\"app_id\":\"" + jsonEscape(app.appId) + "\","
+                   "\"name\":\"" + jsonEscape(app.name) + "\","
+                   "\"cx\":0,\"cy\":0,"
+                   "\"running\":" + std::string(matchedWinIds.empty() ? "false" : "true") + ","
+                   "\"pinned\":true,"
+                   "\"window_ids\":[" + widArr + "]"
+                   "}";
+    }
+
+    std::string shellTb = "{"
+                          "\"available\":true,"
+                          "\"dock_stream_available\":false,"
+                          "\"monitor_id\":\"\","
+                          "\"width\":0,\"height\":0,"
+                          "\"tray_left\":0,\"tray_top\":0,\"tray_right\":0,\"tray_bottom\":0,"
+                          "\"flyout_open\":false,"
+                          "\"items\":[" + tbItems + "]"
+                          "}";
+
+    return "{\"monitors\":[" + items + "],\"windows\":[" + winItems + "],\"foreground_window_id\":\"" +
+           jsonEscape(fgId) + "\",\"shell_taskbar\":" + shellTb + "}";
 }
 
 std::string MutterDisplayManager::stateJson(const std::string& extraId) {
@@ -1764,6 +2022,180 @@ std::vector<uint8_t> MutterDisplayManager::captureThumbnailJpeg(const std::strin
         snap = pw->latestFrame;
     }
     return encodeFrameToJpeg(snap, maxW);
+}
+
+void MutterDisplayManager::stopWindowStreamLocked(const std::string& windowId, const std::shared_ptr<PipeWireCaptureStream>& pw) {
+    if (!pw) return;
+    std::string path = pw->streamObjPath;
+    pw->stop();
+    if (dbusConn_ && !path.empty()) {
+        GVariant* r = g_dbus_connection_call_sync(
+            static_cast<GDBusConnection*>(dbusConn_), "org.gnome.Mutter.ScreenCast", path.c_str(),
+            "org.gnome.Mutter.ScreenCast.Stream", "Stop",
+            nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 1200, nullptr, nullptr
+        );
+        if (r) g_variant_unref(r);
+    }
+    std::lock_guard<std::mutex> ilk(inputMu_);
+    inputCache_.erase(windowId);
+}
+
+std::shared_ptr<PipeWireCaptureStream> MutterDisplayManager::ensureWindowStreamLocked(const LinuxWindowInfo& win) {
+    if (!initialized_.load() && !initLocked()) return nullptr;
+    if (auto it = windowStreams_.find(win.id); it != windowStreams_.end() && it->second) {
+        if (!it->second->isDead() && isStreamObjectAliveLocked(it->second->streamObjPath)) {
+            return it->second;
+        }
+        it->second->stop();
+        windowStreams_.erase(it);
+    }
+    if (!dbusConn_ || scSessionPath_.empty() || win.windowId == 0) return nullptr;
+    auto* conn = static_cast<GDBusConnection*>(dbusConn_);
+
+    GVariantBuilder opts;
+    g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&opts, "{sv}", "window-id", g_variant_new_uint64(win.windowId));
+    g_variant_builder_add(&opts, "{sv}", "cursor-mode", g_variant_new_uint32(1));
+
+    GError* err = nullptr;
+    GVariant* stRes = g_dbus_connection_call_sync(
+        conn, "org.gnome.Mutter.ScreenCast", scSessionPath_.c_str(),
+        "org.gnome.Mutter.ScreenCast.Session", "RecordWindow",
+        g_variant_new("(a{sv})", &opts),
+        G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, &err
+    );
+    if (!stRes) {
+        HostLogger::shared().err(std::string("[mutter] RecordWindow failed: ") + (err ? err->message : "unknown"));
+        if (err) g_error_free(err);
+        return nullptr;
+    }
+    const gchar* stPathC = nullptr;
+    g_variant_get(stRes, "(&o)", &stPathC);
+    std::string stPath = stPathC ? stPathC : "";
+    g_variant_unref(stRes);
+
+    GVariant* startRes = g_dbus_connection_call_sync(
+        conn, "org.gnome.Mutter.ScreenCast", stPath.c_str(),
+        "org.gnome.Mutter.ScreenCast.Stream", "Start",
+        nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, &err
+    );
+    if (!startRes) {
+        if (err) g_error_free(err);
+        return nullptr;
+    }
+    g_variant_unref(startRes);
+
+    uint32_t nodeId = 0;
+    {
+        std::unique_lock<std::mutex> nlk(gNodeMu);
+        gNodeCv.wait_for(nlk, std::chrono::milliseconds(2500), [&]() {
+            return gStreamNodes.find(stPath) != gStreamNodes.end();
+        });
+        if (auto it = gStreamNodes.find(stPath); it != gStreamNodes.end()) nodeId = it->second;
+    }
+    if (nodeId == 0) return nullptr;
+
+    auto pw = std::make_shared<PipeWireCaptureStream>();
+    pw->nodeId = nodeId;
+    pw->streamObjPath = stPath;
+    pw->reqWidth = std::max(64, win.width);
+    pw->reqHeight = std::max(64, win.height);
+    pw->reqHz = 60;
+    pw->isVirtual = false;
+
+    if (!pw->start()) return nullptr;
+    {
+        std::unique_lock<std::mutex> flk(pw->frameMu);
+        pw->frameCv.wait_for(flk, std::chrono::milliseconds(600), [&]() { return !pw->latestFrame.pixels.empty(); });
+    }
+    windowStreams_[win.id] = pw;
+    HostLogger::shared().info("[mutter] Started PipeWire RecordWindow for " + win.id + " node=" + std::to_string(nodeId) + " stream=" + stPath);
+    return pw;
+}
+
+uint64_t MutterDisplayManager::subscribeWindowFrames(const std::string& windowId, FrameCallback cb, int* outW, int* outH) {
+    auto winOpt = resolveWindow(windowId);
+    if (!winOpt) return 0;
+
+    std::shared_ptr<PipeWireCaptureStream> pw;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        pw = ensureWindowStreamLocked(*winOpt);
+    }
+    if (!pw) return 0;
+
+    uint64_t subId = 0;
+    RawFrame initial;
+    {
+        std::lock_guard<std::mutex> flk(pw->frameMu);
+        subId = pw->nextSubId++;
+        pw->subscribers[subId] = cb;
+        initial = pw->latestFrame;
+        if (outW) *outW = initial.width > 0 ? initial.width : std::max(64, winOpt->width);
+        if (outH) *outH = initial.height > 0 ? initial.height : std::max(64, winOpt->height);
+    }
+    if (!initial.pixels.empty() && cb) cb(initial);
+    return subId;
+}
+
+void MutterDisplayManager::unsubscribeWindowFrames(const std::string& windowId, uint64_t subId) {
+    if (subId == 0) return;
+    std::shared_ptr<PipeWireCaptureStream> toStop;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = windowStreams_.find(windowId);
+        if (it == windowStreams_.end() || !it->second) return;
+        size_t remain = 0;
+        {
+            std::lock_guard<std::mutex> flk(it->second->frameMu);
+            it->second->subscribers.erase(subId);
+            remain = it->second->subscribers.size();
+        }
+        if (remain == 0) {
+            toStop = it->second;
+            windowStreams_.erase(it);
+            stopWindowStreamLocked(windowId, toStop);
+        }
+    }
+}
+
+std::vector<uint8_t> MutterDisplayManager::captureWindowThumbnailJpeg(const std::string& windowId, int maxW) {
+    std::shared_ptr<PipeWireCaptureStream> existing;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto it = windowStreams_.find(windowId); it != windowStreams_.end() && it->second && !it->second->isDead()) {
+            existing = it->second;
+        }
+    }
+    if (existing) {
+        RawFrame snap;
+        {
+            std::lock_guard<std::mutex> flk(existing->frameMu);
+            snap = existing->latestFrame;
+        }
+        if (!snap.pixels.empty()) return encodeFrameToJpeg(snap, maxW);
+    }
+
+    RawFrame captured;
+    std::mutex capMu;
+    std::condition_variable capCv;
+    bool got = false;
+    uint64_t sub = subscribeWindowFrames(windowId, [&](const RawFrame& f) {
+        std::lock_guard<std::mutex> clk(capMu);
+        if (!got && !f.pixels.empty()) {
+            captured = f;
+            got = true;
+            capCv.notify_one();
+        }
+    });
+    if (sub == 0) return {};
+    {
+        std::unique_lock<std::mutex> clk(capMu);
+        capCv.wait_for(clk, std::chrono::milliseconds(600), [&]() { return got; });
+    }
+    unsubscribeWindowFrames(windowId, sub);
+    if (captured.pixels.empty()) return {};
+    return encodeFrameToJpeg(captured, maxW);
 }
 
 std::pair<std::string, std::string> MutterDisplayManager::addVirtualMonitor(int width, int height, int hz, int dpi) {
@@ -2180,6 +2612,42 @@ MutterDisplayManager::InputTargetCache MutterDisplayManager::getOrRefreshInputTa
             return it->second;
         }
     }
+    if (monitorId.rfind("win_", 0) == 0) {
+        std::shared_ptr<PipeWireCaptureStream> pw;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (auto it = windowStreams_.find(monitorId); it != windowStreams_.end()) {
+                pw = it->second;
+            }
+        }
+        if (pw) {
+            tgt.streamPath = pw->streamObjPath;
+            std::lock_guard<std::mutex> flk(pw->frameMu);
+            tgt.width = pw->latestFrame.width > 0 ? pw->latestFrame.width : pw->reqWidth;
+            tgt.height = pw->latestFrame.height > 0 ? pw->latestFrame.height : pw->reqHeight;
+        }
+        if (tgt.streamPath.empty() || tgt.width <= 0 || tgt.height <= 0) {
+            if (auto winOpt = resolveWindow(monitorId)) {
+                if (tgt.streamPath.empty()) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    pw = ensureWindowStreamLocked(*winOpt);
+                    if (pw) tgt.streamPath = pw->streamObjPath;
+                }
+                if (tgt.width <= 0) tgt.width = std::max(1, winOpt->width);
+                if (tgt.height <= 0) tgt.height = std::max(1, winOpt->height);
+            }
+        }
+        if (tgt.streamPath.empty()) return tgt;
+        tgt.scale = 1.0;
+        tgt.useLogicalCoords = false;
+        tgt.calibrated = true;
+        tgt.tsUs = now;
+        {
+            std::lock_guard<std::mutex> ilk(inputMu_);
+            inputCache_[monitorId] = tgt;
+        }
+        return tgt;
+    }
     auto monOpt = resolveDisplay(monitorId);
     if (!monOpt) return tgt;
     {
@@ -2292,6 +2760,9 @@ void MutterDisplayManager::injectMouseMove(const std::string& monitorId, float n
 }
 
 void MutterDisplayManager::injectMouseButton(const std::string& monitorId, int16_t button, bool isDown, float normX, float normY) {
+    if (isDown && monitorId.rfind("win_", 0) == 0) {
+        activateWindowThrottled(monitorId);
+    }
     injectMouseMove(monitorId, normX, normY);
     int evBtn = BTN_LEFT;
     {

@@ -1,0 +1,8 @@
+{
+  "uuid": "desk2xr-windows@desk2xr.local",
+  "name": "Desk2XR Window Bridge",
+  "description": "Exposes window listing, activation, resize, and close over session D-Bus for Desk2XR Linux Host.",
+  "shell-version": ["45", "46", "47", "48"],
+  "url": "https://github.com/Torch-Katsuragi/desk2xr",
+  "version": 1
+}

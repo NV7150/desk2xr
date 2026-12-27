@@ -1,5 +1,6 @@
 #pragma once
 #include "config.hpp"
+#include "desktop_apps_linux.hpp"
 #include "wire_protocol.hpp"
 #include <atomic>
 #include <cstdint>
@@ -71,14 +72,30 @@ public:
 
     std::vector<LinuxMonitorInfo> enumerateMonitors();
     std::optional<LinuxMonitorInfo> resolveDisplay(const std::string& id);
+    std::vector<LinuxWindowInfo> enumerateWindows(std::string* outForegroundId = nullptr);
+    std::optional<LinuxWindowInfo> resolveWindow(const std::string& id);
+    bool activateWindow(const std::string& id);
+    void activateWindowThrottled(const std::string& id);
+    bool closeWindow(const std::string& id);
+    struct ResizeWindowResult {
+        bool ok = false;
+        int appliedW = 0;
+        int appliedH = 0;
+        bool changed = false;
+        bool resizable = true;
+    };
+    ResizeWindowResult resizeWindow(const std::string& id, int width, int height);
 
     std::string sourcesJson();
     std::string stateJson(const std::string& extraId = "");
 
     uint64_t subscribeMonitorFrames(const std::string& monitorId, FrameCallback cb, int* outW = nullptr, int* outH = nullptr);
     void unsubscribeMonitorFrames(const std::string& monitorId, uint64_t subId);
+    uint64_t subscribeWindowFrames(const std::string& windowId, FrameCallback cb, int* outW = nullptr, int* outH = nullptr);
+    void unsubscribeWindowFrames(const std::string& windowId, uint64_t subId);
 
     std::vector<uint8_t> captureThumbnailJpeg(const std::string& monitorId, int maxW);
+    std::vector<uint8_t> captureWindowThumbnailJpeg(const std::string& windowId, int maxW);
 
     std::pair<std::string, std::string> addVirtualMonitor(int width, int height, int hz, int dpi = 0);
     bool removeVirtualMonitor(const std::string& id);
@@ -138,6 +155,8 @@ private:
     bool isStreamObjectAliveLocked(const std::string& streamPath) const;
     void refreshPhysicalStreamsLocked();
     std::shared_ptr<PipeWireCaptureStream> ensureMonitorStreamLocked(const LinuxMonitorInfo& mon);
+    std::shared_ptr<PipeWireCaptureStream> ensureWindowStreamLocked(const LinuxWindowInfo& win);
+    void stopWindowStreamLocked(const std::string& windowId, const std::shared_ptr<PipeWireCaptureStream>& pw);
     std::shared_ptr<PipeWireCaptureStream> createVirtualStreamLocked(const std::string& name, int width, int height, int hz, std::string* outMetaConn);
     void releaseDeckLatchedIfAny();
     void stopBlackoutOverlayLocked();
@@ -202,6 +221,9 @@ private:
     std::unordered_map<std::string, SavedPhysMode> savedPhysModes_;
     std::vector<std::string> physOrder_;
     std::unordered_map<std::string, std::shared_ptr<PipeWireCaptureStream>> physStreams_;
+    std::unordered_map<std::string, std::shared_ptr<PipeWireCaptureStream>> windowStreams_;
+    std::string lastActivateWindowId_;
+    uint64_t lastActivateUs_ = 0;
 
     std::mutex inputMu_;
     std::unordered_map<std::string, InputTargetCache> inputCache_;

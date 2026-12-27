@@ -45,6 +45,7 @@ mkdir -p \
     "$DEB_ROOT/usr/lib/systemd/user" \
     "$DEB_ROOT/usr/lib/udev/rules.d" \
     "$DEB_ROOT/usr/share/polkit-1/actions" \
+    "$DEB_ROOT/usr/share/gnome-shell/extensions/desk2xr-windows@desk2xr.local" \
     "$DEB_ROOT/usr/share/applications" \
     "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps" \
     "$DEB_ROOT/usr/share/doc/desk2xr-host"
@@ -52,6 +53,8 @@ mkdir -p \
 install -m 0755 "$BIN" "$DEB_ROOT/usr/bin/desk2xr-host"
 install -m 0755 packaging/apply-deb-update "$DEB_ROOT/usr/lib/desk2xr/apply-deb-update"
 install -m 0644 packaging/com.k-root.desk2xr.update.policy "$DEB_ROOT/usr/share/polkit-1/actions/com.k-root.desk2xr.update.policy"
+install -m 0644 packaging/gnome-extension/desk2xr-windows@desk2xr.local/metadata.json "$DEB_ROOT/usr/share/gnome-shell/extensions/desk2xr-windows@desk2xr.local/metadata.json"
+install -m 0644 packaging/gnome-extension/desk2xr-windows@desk2xr.local/extension.js "$DEB_ROOT/usr/share/gnome-shell/extensions/desk2xr-windows@desk2xr.local/extension.js"
 install -m 0644 packaging/desk2xr-host.service "$DEB_ROOT/usr/lib/systemd/user/desk2xr-host.service"
 install -m 0644 packaging/60-desk2xr.rules "$DEB_ROOT/usr/lib/udev/rules.d/60-desk2xr.rules"
 install -m 0644 packaging/desk2xr-host.desktop "$DEB_ROOT/usr/share/applications/desk2xr-host.desktop"
@@ -108,8 +111,10 @@ rm -rf "$DEB_ROOT"
 # ---- 2. Portable archive (.tar.gz) ----
 TAR_NAME="Desk2XRHost-Linux-${PKG_ARCH}"
 TAR_ROOT="$DIST_DIR/$TAR_NAME"
-mkdir -p "$TAR_ROOT/packaging"
+mkdir -p "$TAR_ROOT/packaging/gnome-extension/desk2xr-windows@desk2xr.local"
 install -m 0755 "$BIN" "$TAR_ROOT/desk2xr-host"
+install -m 0644 packaging/gnome-extension/desk2xr-windows@desk2xr.local/metadata.json "$TAR_ROOT/packaging/gnome-extension/desk2xr-windows@desk2xr.local/metadata.json"
+install -m 0644 packaging/gnome-extension/desk2xr-windows@desk2xr.local/extension.js "$TAR_ROOT/packaging/gnome-extension/desk2xr-windows@desk2xr.local/extension.js"
 install -m 0644 packaging/desk2xr-host.service "$TAR_ROOT/packaging/desk2xr-host.service"
 install -m 0644 packaging/60-desk2xr.rules "$TAR_ROOT/packaging/60-desk2xr.rules"
 install -m 0644 packaging/desk2xr-host.desktop "$TAR_ROOT/packaging/desk2xr-host.desktop"
@@ -125,6 +130,13 @@ install -m 0755 "$SRC/desk2xr-host" "$HOME/.local/bin/desk2xr-host"
 sed "s|/usr/bin/desk2xr-host|$HOME/.local/bin/desk2xr-host|g" "$SRC/packaging/desk2xr-host.service" > "$HOME/.config/systemd/user/desk2xr-host.service"
 sed "s|/usr/bin/desk2xr-host|$HOME/.local/bin/desk2xr-host|g" "$SRC/packaging/desk2xr-host.desktop" > "$HOME/.local/share/applications/desk2xr-host.desktop"
 install -m 0644 "$SRC/packaging/desk2xr-host.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/desk2xr-host.svg"
+EXT_DST="$HOME/.local/share/gnome-shell/extensions/desk2xr-windows@desk2xr.local"
+mkdir -p "$EXT_DST"
+install -m 0644 "$SRC/packaging/gnome-extension/desk2xr-windows@desk2xr.local/metadata.json" "$EXT_DST/metadata.json"
+install -m 0644 "$SRC/packaging/gnome-extension/desk2xr-windows@desk2xr.local/extension.js" "$EXT_DST/extension.js"
+if command -v gnome-extensions >/dev/null 2>&1; then
+    gnome-extensions enable desk2xr-windows@desk2xr.local >/dev/null 2>&1 || true
+fi
 if [[ -w /etc/udev/rules.d ]]; then
     install -m 0644 "$SRC/packaging/60-desk2xr.rules" /etc/udev/rules.d/60-desk2xr.rules
     udevadm control --reload-rules >/dev/null 2>&1 || true
@@ -141,6 +153,10 @@ cat > "$TAR_ROOT/uninstall.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 systemctl --user disable --now desk2xr-host.service >/dev/null 2>&1 || true
+if command -v gnome-extensions >/dev/null 2>&1; then
+    gnome-extensions disable desk2xr-windows@desk2xr.local >/dev/null 2>&1 || true
+fi
+rm -rf "$HOME/.local/share/gnome-shell/extensions/desk2xr-windows@desk2xr.local"
 rm -f "$HOME/.config/systemd/user/desk2xr-host.service"
 rm -f "$HOME/.local/share/applications/desk2xr-host.desktop"
 rm -f "$HOME/.local/share/icons/hicolor/scalable/apps/desk2xr-host.svg"

@@ -698,6 +698,162 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
         return;
     }
 
+    if (method == "GET" && path == "/api/window/icon") {
+        std::string id = queryParam(target, "id");
+        int sz = std::atoi(queryParam(target, "size").c_str());
+        if (sz <= 0) sz = 64;
+        std::string desktopId;
+        std::string procName;
+        if (auto win = MutterDisplayManager::shared().resolveWindow(id)) {
+            desktopId = win->desktopId;
+            procName = win->process;
+        }
+        auto png = resolveDesktopIconPng(desktopId, procName, sz);
+        if (!png.empty()) {
+            std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: " +
+                              std::to_string(png.size()) + "\r\nConnection: close\r\n\r\n";
+            sendAllStr(fd, hdr);
+            sendAllBytes(fd, png.data(), png.size());
+        } else {
+            sendHttpJson(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"icon_unavailable\"}");
+        }
+        return;
+    }
+
+    if (method == "GET" && path == "/api/window/thumbnail") {
+        std::string id = queryParam(target, "id");
+        int reqW = std::atoi(queryParam(target, "w").c_str());
+        if (reqW <= 0) reqW = 320;
+        auto jpg = MutterDisplayManager::shared().captureWindowThumbnailJpeg(id, reqW);
+        if (!jpg.empty()) {
+            std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: " +
+                              std::to_string(jpg.size()) + "\r\nConnection: close\r\n\r\n";
+            sendAllStr(fd, hdr);
+            sendAllBytes(fd, jpg.data(), jpg.size());
+        } else {
+            sendHttpJson(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"thumbnail_unavailable\"}");
+        }
+        return;
+    }
+
+    if (method == "POST" && path == "/api/window/close") {
+        auto ids = jsonGetStringArray(bodyStr, "ids");
+        if (ids.empty()) {
+            std::string single = jsonGetString(bodyStr, "id", "");
+            if (!single.empty()) ids.push_back(single);
+        }
+        int closed = 0;
+        for (const auto& wid : ids) {
+            if (MutterDisplayManager::shared().closeWindow(wid)) ++closed;
+        }
+        sendHttpJson(fd, 200, "OK", "{\"ok\":true,\"closed\":" + std::to_string(closed) + "}");
+        return;
+    }
+
+    if (method == "POST" && path == "/api/window/resize") {
+        std::string id = jsonGetString(bodyStr, "id", "");
+        int w = jsonGetInt(bodyStr, "width", 0);
+        int h = jsonGetInt(bodyStr, "height", 0);
+        auto res = MutterDisplayManager::shared().resizeWindow(id, w, h);
+        if (res.ok) {
+            sendHttpJson(fd, 200, "OK",
+                         "{\"ok\":true,\"applied_width\":" + std::to_string(res.appliedW) +
+                         ",\"applied_height\":" + std::to_string(res.appliedH) +
+                         ",\"changed\":" + std::string(res.changed ? "true" : "false") +
+                         ",\"resizable\":" + std::string(res.resizable ? "true" : "false") + "}");
+        } else {
+            sendHttpJson(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"window_not_found\"}");
+        }
+        return;
+    }
+
+    if (method == "GET" && path == "/api/shell/taskbar/icon") {
+        std::string appId = queryParam(target, "app_id");
+        std::string name = queryParam(target, "name");
+        int sz = std::atoi(queryParam(target, "size").c_str());
+        if (sz <= 0) sz = 64;
+        auto png = resolveDesktopIconPng(appId, name, sz);
+        if (!png.empty()) {
+            std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: " +
+                              std::to_string(png.size()) + "\r\nConnection: close\r\n\r\n";
+            sendAllStr(fd, hdr);
+            sendAllBytes(fd, png.data(), png.size());
+        } else {
+            sendHttpJson(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"icon_unavailable\"}");
+        }
+        return;
+    }
+
+    if (method == "POST" && path == "/api/shell/taskbar/action") {
+        std::string kind = jsonGetString(bodyStr, "kind", "");
+        std::string appId = jsonGetString(bodyStr, "app_id", "");
+        std::string button = jsonGetString(bodyStr, "button", "left");
+        std::string winId = jsonGetString(bodyStr, "window_id", "");
+        if (kind == "app" && button == "left") {
+            if (!winId.empty()) {
+                bool ok = MutterDisplayManager::shared().activateWindow(winId);
+                sendHttpJson(fd, 200, "OK", std::string("{\"ok\":") + (ok ? "true}" : "false}"));
+                return;
+            }
+            bool ok = launchDesktopApp(appId);
+            sendHttpJson(fd, 200, "OK", std::string("{\"ok\":") + (ok ? "true}" : "false}"));
+            return;
+        }
+        sendHttpJson(fd, 200, "OK", "{\"ok\":false,\"error\":\"unsupported_action\"}");
+        return;
+    }
+
+    if (method == "GET" && path == "/api/shell/taskbar/menu") {
+        std::string appId = queryParam(target, "app_id");
+        std::string name = queryParam(target, "name");
+        auto favs = enumerateGnomeFavoriteApps();
+        std::string appLower = detail_apps::toLowerCopy(appId);
+        std::string nameLower = detail_apps::toLowerCopy(name);
+        bool pinned = false;
+        std::string resolvedId = appId;
+        std::string resolvedName = name;
+        for (const auto& f : favs) {
+            if ((!appLower.empty() && detail_apps::toLowerCopy(f.appId) == appLower) ||
+                (!nameLower.empty() && detail_apps::toLowerCopy(f.name) == nameLower)) {
+                pinned = true;
+                resolvedId = f.appId;
+                resolvedName = f.name;
+                break;
+            }
+        }
+        auto wins = MutterDisplayManager::shared().enumerateWindows();
+        std::string widArr;
+        bool first = true;
+        std::string rLower = detail_apps::toLowerCopy(resolvedId);
+        std::string nLower = detail_apps::toLowerCopy(resolvedName);
+        for (const auto& w : wins) {
+            bool match = (!rLower.empty() && detail_apps::toLowerCopy(w.desktopId) == rLower) ||
+                         (!nLower.empty() && detail_apps::toLowerCopy(w.process) == nLower);
+            if (!match) continue;
+            if (!first) widArr += ",";
+            first = false;
+            widArr += "\"" + jsonEscape(w.id) + "\"";
+        }
+        sendHttpJson(fd, 200, "OK",
+                     "{\"ok\":true,\"app_id\":\"" + jsonEscape(resolvedId) +
+                     "\",\"app_name\":\"" + jsonEscape(resolvedName) +
+                     "\",\"pinned\":" + std::string(pinned ? "true" : "false") +
+                     ",\"can_pin\":false,\"window_ids\":[" + widArr + "],\"sections\":[]}");
+        return;
+    }
+
+    if (method == "POST" && path == "/api/shell/taskbar/menu/invoke") {
+        std::string action = jsonGetString(bodyStr, "action", "");
+        std::string appId = jsonGetString(bodyStr, "app_id", "");
+        if (action == "launch_app") {
+            bool ok = launchDesktopApp(appId);
+            sendHttpJson(fd, 200, "OK", std::string("{\"ok\":") + (ok ? "true}" : "false}"));
+            return;
+        }
+        sendHttpJson(fd, 200, "OK", "{\"ok\":false,\"error\":\"unsupported_action\"}");
+        return;
+    }
+
     if (method == "GET" && path == "/api/display/state") {
         sendHttpJson(fd, 200, "OK", MutterDisplayManager::shared().stateJson());
         return;
@@ -1191,6 +1347,7 @@ void Desk2XRHttpServer::handleStreamSession(
     int fd, const std::string& target, const std::string& clientIp,
     const std::string& authToken, bool reqAesGcm, bool reqProtoV2
 ) {
+    std::string srcType = toLower(queryParam(target, "type"));
     std::string id = queryParam(target, "id");
     std::string codecReq = toLower(queryParam(target, "codec"));
     bool useHevc = (codecReq != "h264" && codecReq != "avc");
@@ -1200,12 +1357,23 @@ void Desk2XRHttpServer::handleStreamSession(
     if (brReq <= 0) brReq = 30000000;
     int maxEdgeReq = std::atoi(queryParam(target, "max_edge").c_str());
 
-    auto monOpt = MutterDisplayManager::shared().resolveDisplay(id);
-    if (!monOpt) {
-        sendHttpJson(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"display_not_found\"}");
-        return;
+    const bool isWindow = (srcType == "window");
+    std::string monitorId;
+    if (isWindow) {
+        auto winOpt = MutterDisplayManager::shared().resolveWindow(id);
+        if (!winOpt) {
+            sendHttpJson(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"window_not_found\"}");
+            return;
+        }
+        monitorId = winOpt->id;
+    } else {
+        auto monOpt = MutterDisplayManager::shared().resolveDisplay(id);
+        if (!monOpt) {
+            sendHttpJson(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"display_not_found\"}");
+            return;
+        }
+        monitorId = monOpt->id;
     }
-    std::string monitorId = monOpt->id;
 
     uint64_t udpKey = 0;
     RAND_bytes(reinterpret_cast<uint8_t*>(&udpKey), sizeof(udpKey));
@@ -1297,7 +1465,8 @@ void Desk2XRHttpServer::handleStreamSession(
         [&](const std::string& errMsg) {
             HostLogger::shared().warn("[stream] " + errMsg);
             markDead();
-        }
+        },
+        isWindow
     );
 
     int sndBuf = isUsb ? 524288 : 262144;
@@ -1358,10 +1527,14 @@ void Desk2XRHttpServer::handleStreamSession(
     udpTarget->authToken = authToken;
     udpTarget->v1Cipher = udpV1;
     udpTarget->v2Ciphers = udpV2;
-    udpTarget->onInputPacket = [&, sid](const KdiPacket& pkt) {
+    udpTarget->onInputPacket = [&, sid, isWindow](const KdiPacket& pkt) {
         const uint16_t baseCmd = pkt.cmd & 0x00FF;
         if (baseCmd == KdiCmd::WINDOW_FOCUS) {
-            pipeline.setWindowFocused(pkt.buttonOrDelta != 0);
+            const bool focused = (pkt.buttonOrDelta != 0);
+            pipeline.setWindowFocused(focused);
+            if (isWindow && focused) {
+                MutterDisplayManager::shared().activateWindowThrottled(monitorId);
+            }
         } else if (baseCmd != KdiCmd::REQUEST_IDR) {
             pipeline.noteUserInput();
         }
@@ -1434,7 +1607,11 @@ void Desk2XRHttpServer::handleStreamSession(
             if (auto pkt = KdiPacket::decode(pkt16, 16)) {
                 const uint16_t baseCmd = pkt->cmd & 0x00FF;
                 if (baseCmd == KdiCmd::WINDOW_FOCUS) {
-                    pipeline.setWindowFocused(pkt->buttonOrDelta != 0);
+                    const bool focused = (pkt->buttonOrDelta != 0);
+                    pipeline.setWindowFocused(focused);
+                    if (isWindow && focused) {
+                        MutterDisplayManager::shared().activateWindowThrottled(monitorId);
+                    }
                 } else if (baseCmd != KdiCmd::REQUEST_IDR) {
                     pipeline.noteUserInput();
                 }
