@@ -55,6 +55,7 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private let maxEdge: Int
     private let onFrame: (EncodedVideoFrame) -> Void
     private let onError: (String) -> Void
+    private static let opaqueBlackColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
 
     private let videoQueue = DispatchQueue(label: "com.k-root.desk2xr.video", qos: .userInteractive)
     private let stateLock = NSLock()
@@ -190,7 +191,7 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
         let cfg = SCStreamConfiguration()
         cfg.width = width
         cfg.height = height
-        cfg.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+        cfg.backgroundColor = Self.opaqueBlackColor
         cfg.scalesToFit = true
         if let sr = sourceRect, sr.width > 0, sr.height > 0 {
             cfg.sourceRect = sr
