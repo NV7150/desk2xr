@@ -333,7 +333,12 @@ func runSelfTest() -> Int32 {
             fputs("FAIL [AppWindowMac]: sourceRect clamp mismatch \(localSr)\n", stderr)
             return 1
         }
-        print("PASS [AppWindowMac]: popup selection, Dock plist parser, and display-local sourceRect verified")
+        guard KdvFlag.secureDesktopActive == 0x4000,
+              DisplayManager.shared.sourcesJson().contains("\"secure_desktop_active\":") else {
+            fputs("FAIL [AppWindowMac]: secure_desktop_active contract mismatch\n", stderr)
+            return 1
+        }
+        print("PASS [AppWindowMac]: popup selection, Dock plist parser, display-local sourceRect, and secure_desktop_active verified")
     }
 
     if runE2eTest() != 0 {

@@ -29,6 +29,8 @@ object StreamWindowRegistry {
     private val pendingLaunches = ConcurrentHashMap<String, PendingLaunch>()
     private val secureAutoOpenInFlightUntilMs = ConcurrentHashMap<String, Long>()
     private val lastSecureTriggerUptimeByHost = ConcurrentHashMap<String, Long>()
+    private val lastKnownSecureActiveByHost = ConcurrentHashMap<String, Boolean>()
+    private val userDismissedSecureByHost = ConcurrentHashMap.newKeySet<String>()
     private val lastWindowsEpochByHost = ConcurrentHashMap<String, Long>()
     private val pendingEpochNotifyByHost = ConcurrentHashMap<String, Runnable>()
     private val hostDeckStates = ConcurrentHashMap<String, HostDeckState>()
@@ -226,6 +228,16 @@ object StreamWindowRegistry {
 
     @Volatile
     var onSecureDesktopWindowClosed: ((String) -> Unit)? = null
+
+    @Volatile
+    var onHostSecureDesktopStateChanged: ((String, Boolean) -> Unit)? = null
+
+    fun clearSecureDesktopUserDismissal(hostKey: String) {
+        if (hostKey.isNotEmpty()) {
+            userDismissedSecureByHost.remove(hostKey)
+            secureAutoOpenInFlightUntilMs.remove(hostKey)
+        }
+    }
 
     @Volatile
     private var embeddedShellSessionRef: WeakReference<StreamPanelSession>? = null
@@ -774,6 +786,9 @@ object StreamWindowRegistry {
             val hk = extractHostKey(try { Uri.parse(uriStr) } catch (_: Exception) { null })
             if (hk.isNotEmpty()) {
                 secureAutoOpenInFlightUntilMs.remove(hk)
+                if (!activity.ephemeralClosedRemotely && lastKnownSecureActiveByHost[hk] == true) {
+                    userDismissedSecureByHost.add(hk)
+                }
                 closedSecureHostKey = hk
             }
         }
@@ -976,7 +991,14 @@ object StreamWindowRegistry {
         pendingLaunches.remove(key)
         if (uriStreamType(key) == "secure") {
             val hk = extractHostKey(uri)
-            if (hk.isNotEmpty()) secureAutoOpenInFlightUntilMs.remove(hk)
+            if (hk.isNotEmpty()) {
+                secureAutoOpenInFlightUntilMs.remove(hk)
+                if (closedRemotely) {
+                    userDismissedSecureByHost.remove(hk)
+                } else if (lastKnownSecureActiveByHost[hk] == true) {
+                    userDismissedSecureByHost.add(hk)
+                }
+            }
         }
         if (closedRemotely) {
             active[key]?.get()?.ephemeralClosedRemotely = true
@@ -1073,6 +1095,7 @@ object StreamWindowRegistry {
         primaryW: Int = 1920,
         primaryH: Int = 1080,
         fromLivePush: Boolean = true,
+        forceReopen: Boolean = false,
     ) {
         if (hostKey.isEmpty()) return
         val appCtx = context.applicationContext
@@ -1081,18 +1104,35 @@ object StreamWindowRegistry {
             val now = SystemClock.uptimeMillis()
             if (!secureActive) {
                 if (fromLivePush || (now - (lastSecureTriggerUptimeByHost[hostKey] ?: 0L)) >= 2200L) {
+                    val prev = lastKnownSecureActiveByHost.put(hostKey, false)
+                    userDismissedSecureByHost.remove(hostKey)
                     secureAutoOpenInFlightUntilMs.remove(hostKey)
                     if (isOpen(appCtx, secureUri)) {
-                        close(appCtx, secureUri)
+                        close(appCtx, secureUri, closedRemotely = true)
+                    }
+                    if (prev == true) {
+                        onHostSecureDesktopStateChanged?.invoke(hostKey, false)
                     }
                 }
             } else {
+                val prev = lastKnownSecureActiveByHost.put(hostKey, true)
                 lastSecureTriggerUptimeByHost[hostKey] = now
+                if (prev == false || forceReopen) {
+                    userDismissedSecureByHost.remove(hostKey)
+                }
+                if (forceReopen) {
+                    secureAutoOpenInFlightUntilMs.remove(hostKey)
+                }
+                if (prev != true) {
+                    onHostSecureDesktopStateChanged?.invoke(hostKey, true)
+                }
                 val flyoutUri = buildUri(hostKey, "shell", "flyout")
                 if (isOpen(appCtx, flyoutUri)) {
-                    close(appCtx, flyoutUri)
+                    close(appCtx, flyoutUri, closedRemotely = true)
                 }
-                if (openMonitorCountForHost(hostKey) == 0 &&
+                val allowOpen = forceReopen ||
+                    (!userDismissedSecureByHost.contains(hostKey) && openMonitorCountForHost(hostKey) == 0)
+                if (allowOpen &&
                     !isOpen(appCtx, secureUri) &&
                     hostIp.isNotEmpty() && token.isNotEmpty()
                 ) {
@@ -1259,7 +1299,8 @@ object StreamWindowRegistry {
             }
         }
         for (uriStr in toClose) {
-            close(context, Uri.parse(uriStr))
+            val t = uriStreamType(uriStr)
+            close(context, Uri.parse(uriStr), closedRemotely = (t == "secure" || t == "shell"))
         }
 
         val am = context.getSystemService(ActivityManager::class.java) ?: return
@@ -1291,7 +1332,11 @@ object StreamWindowRegistry {
                     continue
                 }
                 try {
-                    active[uriStr]?.get()?.suppressRemoteCloseOnFinish = true
+                    val actRef = active[uriStr]?.get()
+                    if (uriStr.endsWith("/secure/desktop") || uriStr.endsWith("/shell/flyout")) {
+                        actRef?.ephemeralClosedRemotely = true
+                    }
+                    actRef?.suppressRemoteCloseOnFinish = true
                     task.finishAndRemoveTask()
                 } catch (_: Exception) {
                 }

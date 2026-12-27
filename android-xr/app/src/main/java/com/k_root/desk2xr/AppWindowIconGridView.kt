@@ -3,8 +3,15 @@ package com.k_root.desk2xr
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -40,6 +47,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         val displayLabel: String,
         val taskbarItem: ShellTaskbarItem?,
         val windows: List<WindowItem>,
+        val isSecureDesktop: Boolean = false,
     ) {
         val primaryWindow: WindowItem? get() = windows.firstOrNull { !it.minimized } ?: windows.firstOrNull()
         val isPinned: Boolean get() = taskbarItem?.pinned == true || (taskbarItem != null && !taskbarItem.running)
@@ -236,6 +244,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
     var onPinnedTaskbarAppTap: ((ShellTaskbarItem) -> Unit)? = null
     var onContextMenuAction: ((ContextMenuRequest) -> Unit)? = null
     var onHoverWindowChanged: ((WindowItem?) -> Unit)? = null
+    var onSecureDesktopTap: (() -> Unit)? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var bottomDockInsetPx: Int = 0
@@ -513,6 +522,8 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
     private var curEntries: List<AppGroupEntry> = emptyList()
     private var curOpenIds: Set<String> = emptySet()
     private var curAccentColor: Int = Color.parseColor(MonochromeTokens.ACCENT_LIGHT)
+    private var curSecureDesktopActive: Boolean = false
+    private var curSecureDesktopOpen: Boolean = false
     private var lastColumns: Int = -1
     private var lastRenderSig: String = ""
 
@@ -569,6 +580,8 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         curTaskbarItems = emptyList()
         curEntries = emptyList()
         curOpenIds = emptySet()
+        curSecureDesktopActive = false
+        curSecureDesktopOpen = false
         lastRenderSig = ""
         gridContainer.removeAllViews()
     }
@@ -582,12 +595,17 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         openWindowIds: Set<String>,
         accentColor: Int,
         taskbarItems: List<ShellTaskbarItem> = emptyList(),
+        secureDesktopActive: Boolean = false,
+        isSecureDesktopOpen: Boolean = false,
     ) {
         val cols = computeColumns(width)
         val appTbItems = taskbarItems.filter { it.kind == "app" }
         val sig = buildString {
             append(hostKey).append('|').append(ip).append('|').append(port)
-                .append('|').append(accentColor).append('|').append(cols).append('|')
+                .append('|').append(accentColor).append('|').append(cols)
+                .append('|').append(if (secureDesktopActive) '1' else '0')
+                .append(':').append(if (isSecureDesktopOpen) '1' else '0')
+                .append('|')
             for (tb in appTbItems) {
                 append("tb:").append(tb.appId).append(':').append(tb.name)
                     .append(':').append(if (tb.running) 'r' else 'p')
@@ -610,7 +628,9 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         curToken = token
         curWindows = windows
         curTaskbarItems = appTbItems
-        curEntries = buildGroupedEntries(windows, appTbItems)
+        curSecureDesktopActive = secureDesktopActive
+        curSecureDesktopOpen = isSecureDesktopOpen
+        curEntries = buildGroupedEntries(windows, appTbItems, secureDesktopActive)
         curOpenIds = openWindowIds
         curAccentColor = accentColor
         if (sig == lastRenderSig && gridContainer.childCount > 0) return
@@ -623,10 +643,23 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
     private fun buildGroupedEntries(
         windows: List<WindowItem>,
         appTaskbarItems: List<ShellTaskbarItem>,
+        secureDesktopActive: Boolean,
     ): List<AppGroupEntry> {
         val windowsById = windows.associateBy { it.id }
         val consumedWinIds = HashSet<String>()
-        val entries = ArrayList<AppGroupEntry>(appTaskbarItems.size + windows.size)
+        val entries = ArrayList<AppGroupEntry>(appTaskbarItems.size + windows.size + if (secureDesktopActive) 1 else 0)
+
+        if (secureDesktopActive) {
+            entries.add(
+                AppGroupEntry(
+                    groupKey = "__special_secure_desktop__",
+                    displayLabel = AppI18n.s(context).secureDesktopWindowTitle,
+                    taskbarItem = null,
+                    windows = emptyList(),
+                    isSecureDesktop = true,
+                )
+            )
+        }
 
         for (tb in appTaskbarItems) {
             val matched = tb.windowIds.mapNotNull { wid ->
@@ -929,13 +962,22 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         thumbImageViewsByWinId.clear()
 
         if (hoveredEntryWindows.isEmpty()) {
-            // Compact pinned inactive app chip
+            // Compact pinned inactive app chip or special Lock / UAC chip
             val headerRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(10), dp(7), dp(10), dp(7))
             }
-            if (iconBmp != null) {
+            if (entry.isSecureDesktop) {
+                val badgeTint = if (curSecureDesktopOpen) curAccentColor else Color.parseColor("#FBBF24")
+                headerRow.addView(
+                    ImageView(context).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        setImageDrawable(buildSecureDesktopBadgeDrawable(badgeTint))
+                    },
+                    LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(6) }
+                )
+            } else if (iconBmp != null) {
                 headerRow.addView(
                     ImageView(context).apply {
                         scaleType = ImageView.ScaleType.FIT_CENTER
@@ -1547,14 +1589,108 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
             layoutParams = LayoutParams(dp(boxDp), dp(boxDp), Gravity.CENTER)
         }
 
+    private fun buildSecureDesktopBadgeDrawable(tintColor: Int): Drawable =
+        object : Drawable() {
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = tintColor
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = tintColor
+                style = Paint.Style.FILL
+            }
+            private val cutoutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#1A1E28")
+                style = Paint.Style.FILL
+            }
+
+            override fun draw(canvas: Canvas) {
+                val b = bounds
+                val w = b.width().toFloat()
+                val h = b.height().toFloat()
+                if (w <= 0f || h <= 0f) return
+                val u = minOf(w, h) / 48f
+                val ox = b.left + (w - 48f * u) * 0.5f
+                val oy = b.top + (h - 48f * u) * 0.5f
+
+                // Outer shield outline
+                val shield = Path().apply {
+                    moveTo(ox + 24f * u, oy + 4f * u)
+                    lineTo(ox + 40f * u, oy + 10f * u)
+                    lineTo(ox + 40f * u, oy + 23f * u)
+                    cubicTo(
+                        ox + 40f * u, oy + 33.5f * u,
+                        ox + 33.2f * u, oy + 40.8f * u,
+                        ox + 24f * u, oy + 44f * u
+                    )
+                    cubicTo(
+                        ox + 14.8f * u, oy + 40.8f * u,
+                        ox + 8f * u, oy + 33.5f * u,
+                        ox + 8f * u, oy + 23f * u
+                    )
+                    lineTo(ox + 8f * u, oy + 10f * u)
+                    close()
+                }
+                strokePaint.strokeWidth = max(1.5f, 3.0f * u)
+                canvas.drawPath(shield, strokePaint)
+
+                // Padlock shackle
+                val shackle = RectF(ox + 18.5f * u, oy + 14.5f * u, ox + 29.5f * u, oy + 25.5f * u)
+                strokePaint.strokeWidth = max(1.5f, 2.8f * u)
+                canvas.drawArc(shackle, 180f, 180f, false, strokePaint)
+
+                // Padlock body
+                val body = RectF(ox + 15.5f * u, oy + 21.5f * u, ox + 32.5f * u, oy + 34.5f * u)
+                canvas.drawRoundRect(body, 2.8f * u, 2.8f * u, fillPaint)
+
+                // Keyhole dot + slot
+                canvas.drawCircle(ox + 24f * u, oy + 26.8f * u, 1.9f * u, cutoutPaint)
+                val slot = RectF(ox + 22.9f * u, oy + 27.5f * u, ox + 25.1f * u, oy + 31.3f * u)
+                canvas.drawRoundRect(slot, 1.0f * u, 1.0f * u, cutoutPaint)
+            }
+
+            override fun setAlpha(alpha: Int) {
+                strokePaint.alpha = alpha
+                fillPaint.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: ColorFilter?) {
+                strokePaint.colorFilter = colorFilter
+                fillPaint.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+
     private fun buildAppGroupTile(entry: AppGroupEntry): FrameLayout {
-        val anyOpen = entry.windows.any { it.id in curOpenIds }
-        val allMinimized = entry.windows.isNotEmpty() && entry.windows.all { it.minimized }
-        val isMulti = entry.windows.size >= 2
+        val isSec = entry.isSecureDesktop
+        val anyOpen = if (isSec) curSecureDesktopOpen else entry.windows.any { it.id in curOpenIds }
+        val allMinimized = !isSec && entry.windows.isNotEmpty() && entry.windows.all { it.minimized }
+        val isMulti = !isSec && entry.windows.size >= 2
         val density = resources.displayMetrics.density
-        val baseFill = Color.parseColor(if (anyOpen) "#262D3D" else "#16181E")
-        val idleStroke = if (anyOpen) curAccentColor else Color.parseColor("#E6ECF5")
-        val hoverStroke = if (anyOpen) curAccentColor else Color.parseColor("#FFFFFF")
+        val baseFill = Color.parseColor(
+            when {
+                isSec && !anyOpen -> "#2A2116"
+                anyOpen -> "#262D3D"
+                else -> "#16181E"
+            }
+        )
+        val hoverFill = Color.parseColor(
+            if (isSec && !anyOpen) "#3A2D1C" else "#2B3242"
+        )
+        val idleStroke = when {
+            anyOpen -> curAccentColor
+            isSec -> Color.parseColor("#F59E0B")
+            else -> Color.parseColor("#E6ECF5")
+        }
+        val hoverStroke = when {
+            anyOpen -> curAccentColor
+            isSec -> Color.parseColor("#FCD34D")
+            else -> Color.parseColor("#FFFFFF")
+        }
         val closedStrokePx = max(2, (1.25f * density + 0.5f).toInt())
         val openStrokePx = max(dp(2), (2.5f * density + 0.5f).toInt())
         val strokePx = if (anyOpen) openStrokePx else closedStrokePx
@@ -1577,7 +1713,16 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         val colorKey = entry.primaryWindow?.process?.ifEmpty { entry.displayLabel }
             ?: entry.appId.ifEmpty { entry.displayLabel }
 
-        if (isMulti) {
+        if (isSec) {
+            val iconTint = if (anyOpen) curAccentColor else Color.parseColor("#FBBF24")
+            tile.addView(
+                ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setImageDrawable(buildSecureDesktopBadgeDrawable(iconTint))
+                    layoutParams = LayoutParams(dp(44), dp(44), Gravity.CENTER)
+                }
+            )
+        } else if (isMulti) {
             val offsetPx = dp(STACK_OFFSET_DP).toFloat()
             val backFallback = makeMonogramView(entry.displayLabel, STACK_ICON_DP, 13f, colorKey).apply {
                 alpha = 0.72f
@@ -1658,8 +1803,12 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
             )
         }
 
-        if (entry.isRunning) {
-            val mainPillColor = if (anyOpen) curAccentColor else Color.parseColor("#E6ECF5")
+        if (isSec || entry.isRunning) {
+            val mainPillColor = when {
+                anyOpen -> curAccentColor
+                isSec -> Color.parseColor("#F59E0B")
+                else -> Color.parseColor("#E6ECF5")
+            }
             if (isMulti) {
                 val pillRow = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -1705,7 +1854,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                         }
                     },
                     LayoutParams(
-                        dp(if (anyOpen) 20 else 14),
+                        dp(if (anyOpen) 20 else if (isSec) 16 else 14),
                         dp(3),
                         Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                     ).apply {
@@ -1722,8 +1871,8 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
                     lastPointerHoveredTileRef = WeakReference(tile)
                     lastPointerHoveredEntry = entry
                     bg.setStroke(max(dp(2), openStrokePx), hoverStroke)
-                    bg.setColor(Color.parseColor("#2B3242"))
-                    plateBgRef?.setColor(Color.parseColor("#2B3242"))
+                    bg.setColor(hoverFill)
+                    plateBgRef?.setColor(hoverFill)
                     if (contextMenuCard.visibility != View.VISIBLE) {
                         showHoverPreviewForGroup(tile, entry, getCachedIconForGroup(curHostKey, entry))
                     } else if (activeMenuGroupKey == entry.groupKey) {
@@ -1757,6 +1906,10 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
         tile.setOnClickListener {
             hideContextMenuImmediate()
             when {
+                isSec -> {
+                    hideHoverPreviewImmediate()
+                    onSecureDesktopTap?.invoke()
+                }
                 entry.windows.isEmpty() -> {
                     hideHoverPreviewImmediate()
                     entry.taskbarItem?.let { onPinnedTaskbarAppTap?.invoke(it) }
@@ -1780,6 +1933,7 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
             }
         }
         tile.setOnLongClickListener {
+            if (isSec) return@setOnLongClickListener true
             showContextMenuForGroup(tile, entry, getCachedIconForGroup(curHostKey, entry))
             true
         }
@@ -1787,7 +1941,9 @@ class AppWindowIconGridView(context: Context) : FrameLayout(context) {
             if (ev.actionMasked == MotionEvent.ACTION_DOWN &&
                 (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0
             ) {
-                showContextMenuForGroup(tile, entry, getCachedIconForGroup(curHostKey, entry))
+                if (!isSec) {
+                    showContextMenuForGroup(tile, entry, getCachedIconForGroup(curHostKey, entry))
+                }
                 return@setOnTouchListener true
             }
             false

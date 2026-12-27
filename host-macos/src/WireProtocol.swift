@@ -14,6 +14,7 @@ enum KdvFlag {
     static let hostShutdown: UInt16          = 16
     static let hostShutdownCancelled: UInt16 = 32
     static let av1: UInt16                   = 256
+    static let secureDesktopActive: UInt16   = 0x4000
     static let ephemeralStreamClose: UInt16  = 0x8000
 }
 

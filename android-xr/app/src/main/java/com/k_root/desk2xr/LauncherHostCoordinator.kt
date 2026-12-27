@@ -101,7 +101,7 @@ internal fun LauncherActivity.lockCurrentHostPc() {
             Desk2XRProtocol.lockHostWorkstation(ip, port, token)
         }
         if (res == Desk2XRProtocol.LockPcResult.OK) {
-            notifyLauncherHostSecureDesktopState(true, lastMonitors, fromLivePush = true)
+            notifyLauncherHostSecureDesktopState(true, lastMonitors, fromLivePush = true, forceReopen = true)
         }
         val uiS = AppI18n.s(this@lockCurrentHostPc)
         val msg = when (res) {

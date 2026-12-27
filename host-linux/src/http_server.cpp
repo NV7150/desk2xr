@@ -620,7 +620,8 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
         auto& dm = MutterDisplayManager::shared();
         auto upd = HostUpdater::shared().snapshot();
         std::string json = std::string("{\"ok\":true,\"ar_only_mode\":") + (dm.isArOnlyMode() ? "true" : "false") +
-                           ",\"physical_blackout\":" + (dm.isBlackoutEnabled() ? "true" : "false") + "," +
+                           ",\"physical_blackout\":" + (dm.isBlackoutEnabled() ? "true" : "false") +
+                           ",\"secure_desktop_active\":" + (dm.isScreenLocked() ? "true" : "false") + "," +
                            upd.toJsonFields() + ","
                            "\"clip_seq\":" + std::to_string(clip.seq) + ","
                            "\"clip_kind\":\"" + jsonEscape(clip.kind) + "\","
@@ -1358,6 +1359,7 @@ void Desk2XRHttpServer::handleStreamSession(
     int maxEdgeReq = std::atoi(queryParam(target, "max_edge").c_str());
 
     const bool isWindow = (srcType == "window");
+    const bool isSecure = (srcType == "secure");
     std::string monitorId;
     if (isWindow) {
         auto winOpt = MutterDisplayManager::shared().resolveWindow(id);
@@ -1366,6 +1368,20 @@ void Desk2XRHttpServer::handleStreamSession(
             return;
         }
         monitorId = winOpt->id;
+    } else if (isSecure) {
+        auto mons = MutterDisplayManager::shared().enumerateMonitors();
+        if (mons.empty()) {
+            sendHttpJson(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"display_not_found\"}");
+            return;
+        }
+        const LinuxMonitorInfo* prim = &mons[0];
+        for (const auto& m : mons) {
+            if (m.isPrimary) {
+                prim = &m;
+                break;
+            }
+        }
+        monitorId = prim->id;
     } else {
         auto monOpt = MutterDisplayManager::shared().resolveDisplay(id);
         if (!monOpt) {
@@ -1423,6 +1439,9 @@ void Desk2XRHttpServer::handleStreamSession(
         }
     };
 
+    bool cachedSecureLocked = MutterDisplayManager::shared().isScreenLocked();
+    uint64_t lastLockPollUs = monotonicUs();
+
     VideoStreamPipeline pipeline(
         monitorId, fpsReq, brReq, useHevc, maxEdgeReq,
         [&](const EncodedVideoFrame& frame) {
@@ -1430,6 +1449,12 @@ void Desk2XRHttpServer::handleStreamSession(
             uint16_t flags = 0;
             if (frame.isKeyframe) flags |= KdvFlag::KEYFRAME;
             if (frame.isHevc) flags |= KdvFlag::HEVC;
+            uint64_t lockNowUs = monotonicUs();
+            if (lockNowUs - lastLockPollUs >= 200000ULL) {
+                cachedSecureLocked = MutterDisplayManager::shared().isScreenLocked();
+                lastLockPollUs = lockNowUs;
+            }
+            if (cachedSecureLocked) flags |= KdvFlag::SECURE_DESKTOP_ACTIVE;
             if (frame.width != lastW || frame.height != lastH) {
                 if (lastW != 0) flags |= KdvFlag::RES_CHANGED;
                 lastW = frame.width;

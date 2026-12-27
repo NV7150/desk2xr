@@ -322,6 +322,7 @@ internal fun LauncherActivity.setStageMode(mode: String) {
         closeAllMonitorSettings()
         if (hKey.isNotEmpty()) {
             StreamWindowRegistry.closeMonitorsForHost(this, hKey)
+            StreamWindowRegistry.clearSecureDesktopUserDismissal(hKey)
             if (prevMode != "apps") {
                 lastSources?.let { seedKnownAppWindowsBaseline(hKey, it.windows) }
             }
@@ -329,12 +330,40 @@ internal fun LauncherActivity.setStageMode(mode: String) {
         updateStageModeUi()
         updateBulkMonitorButton()
         lastSources?.let { renderSources(h?.ip ?: lastConnectedIp, it, isFreshSnapshot = false) }
+        if (lastSources?.secureDesktopActive == true) {
+            notifyLauncherHostSecureDesktopState(true, lastMonitors, fromLivePush = true, forceReopen = true)
+        }
         val tok = currentToken()
         if (isCurrentHostConnected && h != null && !tok.isNullOrEmpty() && hKey.isNotEmpty() && !isBusyTopology) {
             val initSt = if (prevMode != "apps") lastDisplayState else null
             isBusyTopology = true
             scope.launch {
                 try {
+                    val ip = h.ip.ifEmpty { lastConnectedIp }
+                    val preFresh = runCatching {
+                        withContext(Dispatchers.IO) { Desk2XRProtocol.fetchSources(ip, h.port, tok) }
+                    }.getOrNull()
+                    if (preFresh?.secureDesktopActive == true || (preFresh == null && lastSources?.secureDesktopActive == true)) {
+                        pendingPostUnlockSetupHosts.add(hKey)
+                        if (currentHostKey() == hKey) {
+                            val useRes = preFresh ?: lastSources
+                            if (useRes != null) {
+                                lastMonitors = useRes.monitors
+                                recordHostMonitors(hKey, useRes.monitors)
+                                lastSources = useRes
+                                StreamWindowRegistry.reconcileWithSources(this@setStageMode, hKey, useRes)
+                                renderSources(ip, useRes, isFreshSnapshot = false)
+                            }
+                            notifyLauncherHostSecureDesktopState(
+                                true,
+                                useRes?.monitors ?: lastMonitors,
+                                fromLivePush = true,
+                                forceReopen = true,
+                            )
+                            updateBulkMonitorButton()
+                        }
+                        return@launch
+                    }
                     val (newSt, newRes) = ensureAppsModeDisplayIsolationSuspend(h, hKey, tok, initSt)
                     if (currentHostKey() == hKey) {
                         if (newSt != null) {
@@ -342,7 +371,6 @@ internal fun LauncherActivity.setStageMode(mode: String) {
                             updateDisplayControlUi(newSt)
                         }
                         if (newRes != null) {
-                            val ip = h.ip.ifEmpty { lastConnectedIp }
                             lastMonitors = newRes.monitors
                             recordHostMonitors(hKey, newRes.monitors)
                             lastSources = newRes
@@ -357,7 +385,6 @@ internal fun LauncherActivity.setStageMode(mode: String) {
                         updateBulkMonitorButton()
                         if (newSt != null) {
                             val uiS = AppI18n.s(this@setStageMode)
-                            val ip = h.ip.ifEmpty { lastConnectedIp }
                             statusText.text = when {
                                 newSt.arOnlyMode -> AppI18n.fmt(uiS.arOnlyRunningFmt, ip, newSt.virtualCount)
                                 newSt.physicalBlackout -> AppI18n.fmt(uiS.blackoutActiveStatusFmt, h.name)
@@ -366,7 +393,27 @@ internal fun LauncherActivity.setStageMode(mode: String) {
                         }
                     }
                 } catch (e: Exception) {
-                    if (currentHostKey() == hKey) {
+                    val lowMsg = e.message?.lowercase().orEmpty()
+                    if (lowMsg.contains("secure_desktop") || lowMsg.contains("_failed_5")) {
+                        pendingPostUnlockSetupHosts.add(hKey)
+                        if (currentHostKey() == hKey) {
+                            val ip = h.ip.ifEmpty { lastConnectedIp }
+                            val fresh = runCatching {
+                                withContext(Dispatchers.IO) { Desk2XRProtocol.fetchSources(ip, h.port, tok) }
+                            }.getOrNull()
+                            if (fresh != null) {
+                                lastSources = fresh
+                                lastMonitors = fresh.monitors
+                                renderSources(ip, fresh, isFreshSnapshot = false)
+                            }
+                            notifyLauncherHostSecureDesktopState(
+                                true,
+                                fresh?.monitors ?: lastMonitors,
+                                fromLivePush = true,
+                                forceReopen = true,
+                            )
+                        }
+                    } else if (currentHostKey() == hKey) {
                         statusText.text = formatModeSwitchError(e.message ?: "")
                     }
                 } finally {
@@ -578,16 +625,21 @@ internal fun LauncherActivity.notifyLauncherHostSecureDesktopState(
     secureActive: Boolean,
     monitors: List<MonitorItem>,
     fromLivePush: Boolean = true,
+    forceReopen: Boolean = false,
 ) {
     val h = currentHost ?: return
     val hKey = currentHostKey()
     val ip = h.ip.ifEmpty { lastConnectedIp }
     val tok = currentToken().orEmpty()
     if (hKey.isEmpty() || ip.isEmpty() || tok.isEmpty()) return
-    if (fromLivePush) {
-        lastSources?.let { cur ->
-            if (cur.secureDesktopActive != secureActive) {
-                lastSources = cur.copy(secureDesktopActive = secureActive)
+    var secureChanged = false
+    lastSources?.let { cur ->
+        if (cur.secureDesktopActive != secureActive) {
+            val updated = cur.copy(secureDesktopActive = secureActive)
+            lastSources = updated
+            secureChanged = true
+            if (stageMode == "apps") {
+                renderSources(ip, updated, isFreshSnapshot = false)
             }
         }
     }
@@ -607,9 +659,31 @@ internal fun LauncherActivity.notifyLauncherHostSecureDesktopState(
         primaryW = prim?.width ?: 1920,
         primaryH = prim?.height ?: 1080,
         fromLivePush = fromLivePush,
+        forceReopen = forceReopen,
     )
+    if (secureChanged || stageMode == "apps" || forceReopen) {
+        refreshToggleStates()
+    }
     if (!secureActive) {
         maybeRunDeferredPostUnlockSetup(hKey)
+    }
+}
+
+internal fun LauncherActivity.toggleSecureDesktopWindowFromAppsTab() {
+    val h = currentHost ?: return
+    val hKey = currentHostKey()
+    if (hKey.isEmpty()) return
+    val secureUri = StreamWindowRegistry.buildUri(hKey, "secure", "desktop")
+    if (StreamWindowRegistry.isOpen(this, secureUri)) {
+        StreamWindowRegistry.close(this, secureUri, closedRemotely = false)
+        refreshToggleStates()
+    } else {
+        notifyLauncherHostSecureDesktopState(
+            secureActive = true,
+            monitors = lastMonitors,
+            fromLivePush = true,
+            forceReopen = true,
+        )
     }
 }
 

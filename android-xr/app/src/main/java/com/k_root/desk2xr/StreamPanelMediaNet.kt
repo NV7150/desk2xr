@@ -1318,6 +1318,9 @@ internal fun StreamPanelSession.startStreamLoop() {
                 consecutiveMissingCount++
                 val closeLimit = if (srcType == "monitor") 3 else 2
                 if (consecutiveMissingCount >= closeLimit) {
+                    if (srcType == "secure" || srcType == "shell") {
+                        ephemeralClosedRemotely = true
+                    }
                     StreamWindowRegistry.notifySourceInvalidated(hostKey)
                     mainHandler.post { closeSelfWindow() }
                     break

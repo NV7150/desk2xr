@@ -358,6 +358,20 @@ open class LauncherActivity : AppCompatActivity() {
         StreamWindowRegistry.onSecureDesktopWindowClosed = { closedHostKey ->
             maybeRunDeferredPostUnlockSetup(closedHostKey)
         }
+        StreamWindowRegistry.onHostSecureDesktopStateChanged = { changedHostKey, active ->
+            if (changedHostKey.isNotEmpty() && changedHostKey == currentHostKey()) {
+                lastSources?.let { cur ->
+                    if (cur.secureDesktopActive != active) {
+                        val updated = cur.copy(secureDesktopActive = active)
+                        lastSources = updated
+                        val liveIp = currentHost?.ip?.takeIf { it.isNotEmpty() } ?: lastConnectedIp
+                        if (liveIp.isNotEmpty()) {
+                            renderSources(liveIp, updated, isFreshSnapshot = false)
+                        }
+                    }
+                }
+            }
+        }
         StreamWindowRegistry.onRemoteWindowsEpochChanged = { changedHostKey, _ ->
             if (changedHostKey.isNotEmpty() && changedHostKey == currentHostKey() &&
                 isCurrentHostConnected && !isBusyTopology
@@ -908,6 +922,7 @@ open class LauncherActivity : AppCompatActivity() {
         StreamWindowRegistry.onHostStreamFocused = null
         StreamWindowRegistry.onShellUserLaunchInteraction = null
         StreamWindowRegistry.onSecureDesktopWindowClosed = null
+        StreamWindowRegistry.onHostSecureDesktopStateChanged = null
         StreamWindowRegistry.onRemoteWindowsEpochChanged = null
         StreamWindowRegistry.removeListener(registryListener)
         AudioBridge.removeListener(audioListener)
@@ -1609,6 +1624,9 @@ open class LauncherActivity : AppCompatActivity() {
             }
             onHoverWindowChanged = { _ ->
                 appGridHoverInfoView.text = AppI18n.s(this@LauncherActivity).appGridHint
+            }
+            onSecureDesktopTap = {
+                toggleSecureDesktopWindowFromAppsTab()
             }
         }
         displayStageFrame.addView(appIconGrid)
@@ -3765,6 +3783,8 @@ open class LauncherActivity : AppCompatActivity() {
             .toSet()
         val tok = currentToken().orEmpty()
         val port = currentHost?.port ?: Desk2XRProtocol.DEFAULT_TCP_PORT
+        val isSecureOpen = res.secureDesktopActive && hostKey.isNotEmpty() &&
+            StreamWindowRegistry.isOpen(this, StreamWindowRegistry.buildUri(hostKey, "secure", "desktop"))
         appIconGrid.setState(
             hostKey = hostKey,
             ip = ip,
@@ -3774,6 +3794,8 @@ open class LauncherActivity : AppCompatActivity() {
             openWindowIds = openWinIds,
             accentColor = accentColor,
             taskbarItems = res.shellTaskbar?.items.orEmpty(),
+            secureDesktopActive = res.secureDesktopActive,
+            isSecureDesktopOpen = isSecureOpen,
         )
         stageTabAppsBtn.text = AppI18n.fmt(s.stageTabAppsFmt, appIconGrid.totalEntriesCount())
         syncEmbeddedTaskbarDockState()

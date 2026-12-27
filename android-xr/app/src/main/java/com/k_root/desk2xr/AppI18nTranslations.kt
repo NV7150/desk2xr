@@ -1316,7 +1316,7 @@ internal object AppI18nTranslations {
                 shellStartBtnDesc = "スタート",
                 shellSearchBtnDesc = "検索",
                 shellFlyoutWindowTitle = "Windows メニュー",
-                secureDesktopWindowTitle = "Windows セキュリティ (UAC / ロック画面)",
+                secureDesktopWindowTitle = "ロック画面 / UAC",
                 appMenuPinToTaskbar = "タスクバーにピン留めする",
                 appMenuUnpinFromTaskbar = "タスクバーからピン留めを外す",
                 appMenuCloseWindow = "ウィンドウを閉じる",

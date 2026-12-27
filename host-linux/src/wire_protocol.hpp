@@ -31,6 +31,8 @@ namespace KdvFlag {
     constexpr uint16_t HOST_SHUTDOWN_CANCELLED = 32;
     constexpr uint16_t AV1                     = 256;
     constexpr uint16_t CURSOR_LOCKED           = 512;
+    constexpr uint16_t SECURE_DESKTOP_ACTIVE   = 0x4000;
+    constexpr uint16_t EPHEMERAL_STREAM_CLOSE  = 0x8000;
 }
 
 namespace KdiCmd {

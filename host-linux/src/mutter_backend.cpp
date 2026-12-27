@@ -1750,8 +1750,10 @@ std::string MutterDisplayManager::sourcesJson() {
                           "\"items\":[" + tbItems + "]"
                           "}";
 
+    const bool secActive = isScreenLocked();
     return "{\"monitors\":[" + items + "],\"windows\":[" + winItems + "],\"foreground_window_id\":\"" +
-           jsonEscape(fgId) + "\",\"shell_taskbar\":" + shellTb + "}";
+           jsonEscape(fgId) + "\",\"shell_taskbar\":" + shellTb +
+           ",\"secure_desktop_active\":" + std::string(secActive ? "true" : "false") + "}";
 }
 
 std::string MutterDisplayManager::stateJson(const std::string& extraId) {

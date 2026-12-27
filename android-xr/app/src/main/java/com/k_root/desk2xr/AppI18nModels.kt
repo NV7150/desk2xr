@@ -277,7 +277,7 @@ class SetupWizardStrings(
     val shellStartBtnDesc: String = "Start",
     val shellSearchBtnDesc: String = "Search",
     val shellFlyoutWindowTitle: String = "Windows Menu",
-    val secureDesktopWindowTitle: String = "Windows Security (UAC / Lock)",
+    val secureDesktopWindowTitle: String = "Lock Screen / UAC",
     val appMenuPinToTaskbar: String = "Pin to taskbar",
     val appMenuUnpinFromTaskbar: String = "Unpin from taskbar",
     val appMenuCloseWindow: String = "Close window",

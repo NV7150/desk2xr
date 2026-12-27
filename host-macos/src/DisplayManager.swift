@@ -517,7 +517,8 @@ final class DisplayManager: @unchecked Sendable {
             "\"flyout_open\":false," +
             "\"items\":[\(tbItems)]" +
             "}"
-        return "{\"monitors\":[\(items)],\"windows\":[\(winItems)],\"foreground_window_id\":\"\(jsonEscape(fgId))\",\"shell_taskbar\":\(shellTaskbarJson)}" 
+        let secureActive = isScreenLocked()
+        return "{\"monitors\":[\(items)],\"windows\":[\(winItems)],\"foreground_window_id\":\"\(jsonEscape(fgId))\",\"shell_taskbar\":\(shellTaskbarJson),\"secure_desktop_active\":\(secureActive ? "true" : "false")}" 
     }
 
     func stateJson() -> String {
@@ -861,6 +862,14 @@ final class DisplayManager: @unchecked Sendable {
             _ = setArOnlyMode(false, virtualCount: 0, width: 0, height: 0, hz: 0, dpi: 0)
         }
         updateBlackoutOverlays(show: false)
+    }
+
+    func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let num = dict["CGSSessionScreenIsLocked"] as? NSNumber {
+            return num.boolValue
+        }
+        return (dict["CGSSessionScreenIsLocked"] as? Bool) == true
     }
 
     func lockWorkstation() -> Bool {

@@ -224,7 +224,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         if method == "GET" && path == "/api/ping" {
             let clip = ClipboardSyncManager.shared.snapshot()
             let upd = HostUpdater.shared.snapshot()
-            let json = "{\"ok\":true,\"ar_only_mode\":\(DisplayManager.shared.isArOnlyMode ? "true" : "false"),\"physical_blackout\":\(DisplayManager.shared.isBlackoutEnabled ? "true" : "false")," +
+            let json = "{\"ok\":true,\"ar_only_mode\":\(DisplayManager.shared.isArOnlyMode ? "true" : "false"),\"physical_blackout\":\(DisplayManager.shared.isBlackoutEnabled ? "true" : "false"),\"secure_desktop_active\":\(DisplayManager.shared.isScreenLocked() ? "true" : "false")," +
                        upd.toJsonFields() + "," +
                        "\"clip_seq\":\(clip.seq),\"clip_kind\":\"\(jsonEscape(clip.kind))\"," +
                        "\"clip_hash\":\"\(jsonEscape(clip.hash))\",\"clip_files_bytes\":\(clip.filesBytes),\"clip_files_count\":\(clip.filesCount)}"
@@ -1020,6 +1020,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
     ) {
         let srcType = queryParam(target, "type")
         let isWindow = (srcType == "window")
+        let isSecure = (srcType == "secure")
         let id = queryParam(target, "id")
         let codecReq = queryParam(target, "codec").lowercased()
         let useHevc = (codecReq != "h264" && codecReq != "avc")
@@ -1049,6 +1050,15 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             targetWindowPid = win.pid
             streamLabel = win.id
             initialBounds = DisplayManager.shared.windowBounds(windowID: win.windowID) ?? CGRect(x: win.x, y: win.y, width: win.width, height: win.height)
+        } else if isSecure {
+            let allMons = DisplayManager.shared.enumerateMonitors()
+            guard let mon = allMons.first(where: { $0.isPrimary }) ?? allMons.first else {
+                sendHttpJson(fd: fd, status: 404, reason: "Not Found", json: "{\"ok\":false,\"error\":\"display_not_found\"}")
+                return
+            }
+            targetDisplayId = mon.displayID
+            streamLabel = "secure:\(mon.id)"
+            initialBounds = CGDisplayBounds(mon.displayID)
         } else {
             guard let mon = DisplayManager.shared.resolveDisplay(id: id) else {
                 sendHttpJson(fd: fd, status: 404, reason: "Not Found", json: "{\"ok\":false,\"error\":\"display_not_found\"}")
@@ -1140,6 +1150,9 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             finishSem.signal()
         }
 
+        var cachedSecureLocked = DisplayManager.shared.isScreenLocked()
+        var lastLockPollNs = DispatchTime.now().uptimeNanoseconds
+
         let pipeline = VideoStreamPipeline(
             displayID: targetDisplayId,
             windowID: targetWindowId,
@@ -1159,6 +1172,12 @@ final class Desk2XRHttpServer: @unchecked Sendable {
                 if frame.isKeyframe { flags |= KdvFlag.keyframe }
                 if frame.isHevc { flags |= KdvFlag.hevc }
                 if frame.is10Bit { flags |= KdvFlag.bit10 }
+                let lockNowNs = DispatchTime.now().uptimeNanoseconds
+                if (lockNowNs &- lastLockPollNs) >= 150_000_000 {
+                    cachedSecureLocked = DisplayManager.shared.isScreenLocked()
+                    lastLockPollNs = lockNowNs
+                }
+                if cachedSecureLocked { flags |= KdvFlag.secureDesktopActive }
                 if frame.width != lastW || frame.height != lastH {
                     if lastW != 0 { flags |= KdvFlag.resChanged }
                     lastW = frame.width

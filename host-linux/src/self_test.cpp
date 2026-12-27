@@ -877,11 +877,13 @@ int runE2eTest() {
         if (srcJson.find("\"windows\":[") == std::string::npos ||
             srcJson.find("\"foreground_window_id\"") == std::string::npos ||
             srcJson.find("\"shell_taskbar\":{") == std::string::npos ||
-            srcJson.find("\"dock_stream_available\":false") == std::string::npos) {
+            srcJson.find("\"dock_stream_available\":false") == std::string::npos ||
+            srcJson.find("\"secure_desktop_active\":") == std::string::npos ||
+            KdvFlag::SECURE_DESKTOP_ACTIVE != 0x4000u) {
             std::fprintf(stderr, "FAIL [app_window]: sourcesJson contract missing fields: %s\n", srcJson.c_str());
             return 1;
         }
-        std::printf("PASS [app_window]: ShellBridge JSON parser, favorites(%zu), and sourcesJson dock_stream_available=false verified\n",
+        std::printf("PASS [app_window]: ShellBridge JSON parser, favorites(%zu), sourcesJson dock_stream_available=false, and secure_desktop_active verified\n",
                     favs.size());
     }
     return 0;
