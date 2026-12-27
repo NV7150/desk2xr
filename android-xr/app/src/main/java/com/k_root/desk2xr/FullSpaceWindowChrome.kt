@@ -993,6 +993,7 @@ class FullSpaceWindowChrome(
                     dragExceededSlop = true
                     closeMenu()
                     setManipulating(true)
+                    FullSpaceSessionController.playWindowGrabSound(parentPanel)
                 }
                 val h0 = dragDownDir.x * dragDownDir.x + dragDownDir.z * dragDownDir.z
                 val h1 = normDir.x * normDir.x + normDir.z * normDir.z
@@ -1019,6 +1020,7 @@ class FullSpaceWindowChrome(
                 dragExceededSlop = false
                 setManipulating(false)
                 if (wasDragging) {
+                    FullSpaceSessionController.playWindowReleaseSound(parentPanel)
                     suppressClicksUntilUptimeMs = SystemClock.uptimeMillis() + DRAG_CLICK_SUPPRESS_MS
                     try {
                         onParentPoseDragged?.invoke(parentPanel.getPose(Space.ACTIVITY), true)

@@ -361,6 +361,18 @@ object FullSpaceSessionController {
     @Volatile
     private var spatialAudioEnabledCache: Boolean? = null
 
+    private val soundFeedback = FullSpaceSoundFeedback()
+
+    internal fun playWindowGrabSound(entity: Entity?) {
+        if (!isFullSpaceActive) return
+        soundFeedback.playGrab(xrSession, entity)
+    }
+
+    internal fun playWindowReleaseSound(entity: Entity?) {
+        if (!isFullSpaceActive) return
+        soundFeedback.playRelease(xrSession, entity)
+    }
+
     private val focusOrderKeys = ArrayList<String>()
 
     @Volatile
@@ -970,6 +982,7 @@ object FullSpaceSessionController {
         hideImeAnchorPanel()
         stopHandGestureTracking(disableInSession = false)
         stopMotionAlphaLoop()
+        soundFeedback.release()
         val owner = sessionLifecycleOwner
         sessionLifecycleOwner = null
         xrSession = null
@@ -2217,6 +2230,7 @@ object FullSpaceSessionController {
                 if (result is SessionCreateSuccess) {
                     val session = result.session
                     xrSession = session
+                    soundFeedback.prepare(act.applicationContext)
                     configureInitialSessionTracking(act, session)
                     try {
                         session.scene.setSpaceChangedListener(act.mainExecutor) { ev ->
@@ -2513,6 +2527,7 @@ object FullSpaceSessionController {
                 initialParent: Entity,
             ) {
                 setManipulationToken("move:$targetKey", true)
+                playWindowGrabSound(panelEntity)
                 notifyPointerRayOrigin(inputRay.origin)
                 if (targetKey == LAUNCHER_TARGET_KEY) {
                     onLauncherFocused()
@@ -2549,6 +2564,7 @@ object FullSpaceSessionController {
                 updatedParent: Entity?,
             ) {
                 setManipulationToken("move:$targetKey", false)
+                playWindowReleaseSound(panelEntity)
                 val livePose = runCatching { panelEntity.getPose(Space.ACTIVITY) }.getOrDefault(finalPose)
                 val liveScale = runCatching { panelEntity.getScale(Space.ACTIVITY) }.getOrDefault(finalScale)
                 recordUserMovedPose(targetKey, livePose, liveScale)
@@ -3194,6 +3210,7 @@ object FullSpaceSessionController {
                 if (!g.exceededSlop) {
                     if ((curAnchorWorld - g.downAnchorWorld).length < GROUP_TAP_SLOP_M) return
                     g.exceededSlop = true
+                    playWindowGrabSound(entry.entity)
                 }
                 val horiz0 = g.downDir.x * g.downDir.x + g.downDir.z * g.downDir.z
                 val horiz1 = dir.x * dir.x + dir.z * dir.z
@@ -3213,6 +3230,9 @@ object FullSpaceSessionController {
                 val g = activeGroupShieldGesture ?: return
                 if (g.hostKey != hostKey || g.uriStr != uriStr) return
                 activeGroupShieldGesture = null
+                if (g.exceededSlop) {
+                    playWindowReleaseSound(entry.entity)
+                }
                 val elapsed = SystemClock.uptimeMillis() - g.downUptimeMs
                 if (xrEv.action == InputEvent.Action.UP && !g.exceededSlop && elapsed <= GROUP_TAP_MAX_MS) {
                     finishGroupPlacementMode(hostKey, showToast = true)
@@ -3878,6 +3898,7 @@ object FullSpaceSessionController {
                 resizeEventListener = Consumer { ev ->
                     if (ev.resizeState == ResizeEvent.ResizeState.START) {
                         setManipulationToken("resize:$LAUNCHER_TARGET_KEY", true)
+                        playWindowGrabSound(mainPanel)
                         lastMainResizeMs = 0L
                         onLauncherFocused()
                     }
@@ -3898,6 +3919,7 @@ object FullSpaceSessionController {
                         launcherChrome?.updateForParentSize(nw, nh)
                         if (ev.resizeState == ResizeEvent.ResizeState.END) {
                             setManipulationToken("resize:$LAUNCHER_TARGET_KEY", false)
+                            playWindowReleaseSound(mainPanel)
                             runCatching {
                                 recordUserMovedPose(
                                     LAUNCHER_TARGET_KEY,
@@ -4557,6 +4579,7 @@ object FullSpaceSessionController {
                 resizeEventListener = Consumer { ev ->
                     if (ev.resizeState == ResizeEvent.ResizeState.START) {
                         setManipulationToken("resize:${spec.uriStr}", true)
+                        playWindowGrabSound(panelEntity)
                         lastStreamResizeMs = 0L
                         onPanelFocused(spec.uriStr)
                         streamSession.onFullSpaceUserResizeStart()
@@ -4580,6 +4603,7 @@ object FullSpaceSessionController {
                         }
                         ResizeEvent.ResizeState.END -> {
                             setManipulationToken("resize:${spec.uriStr}", false)
+                            playWindowReleaseSound(panelEntity)
                             var finalW = nw
                             var finalH = nh
                             var appliedPxW = 0
