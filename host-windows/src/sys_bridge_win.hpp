@@ -98,6 +98,10 @@ struct SysPipeReply {
 static_assert(sizeof(SysDesktopShmHeader) == 256, "SysDesktopShmHeader must be 256 bytes");
 static_assert(sizeof(SysPipeReply) == 16, "SysPipeReply must be 16 bytes");
 
+inline constexpr const wchar_t* SYS_ADMIN_ONLY_SDDL  = L"D:(A;;GA;;;SY)(A;;GA;;;BA)";
+inline constexpr const wchar_t* SYS_PIPE_CLIENT_SDDL = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
+inline constexpr DWORD SYS_PIPE_MAX_INSTANCES = 32;
+
 struct ScopedSddlSecurity {
     SECURITY_ATTRIBUTES sa{};
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -2193,10 +2197,12 @@ inline bool test_winlogon_capturer_dxgi_once(
 
 inline int run_system_agent() {
     DESK2XR_LOG_INFO("[sys_bridge] System agent starting (pid=%lu)", GetCurrentProcessId());
-    ScopedSddlSecurity sec;
-    LPSECURITY_ATTRIBUTES psa = sec.valid ? &sec.sa : nullptr;
+    ScopedSddlSecurity stopSec(SYS_ADMIN_ONLY_SDDL);
+    ScopedSddlSecurity pipeSec(SYS_PIPE_CLIENT_SDDL);
+    LPSECURITY_ATTRIBUTES pStopSa = stopSec.valid ? &stopSec.sa : nullptr;
+    LPSECURITY_ATTRIBUTES psa = pipeSec.valid ? &pipeSec.sa : nullptr;
 
-    HANDLE hStop = CreateEventW(psa, TRUE, FALSE, SYS_STOP_EVENT_NAME);
+    HANDLE hStop = CreateEventW(pStopSa, TRUE, FALSE, SYS_STOP_EVENT_NAME);
     if (hStop) ResetEvent(hStop);
 
     const size_t shmSize = sizeof(SysDesktopShmHeader) + SYS_MAX_FRAME_BYTES;
@@ -2230,7 +2236,7 @@ inline int run_system_agent() {
                 SYS_PIPE_NAME,
                 PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                PIPE_UNLIMITED_INSTANCES,
+                SYS_PIPE_MAX_INSTANCES,
                 4096, 4096, 0, psa
             );
             if (hPipe == INVALID_HANDLE_VALUE) {
@@ -2452,13 +2458,13 @@ inline int run_system_service() {
     };
 
     static auto svcMain = [](DWORD, LPWSTR*) {
-        ScopedSddlSecurity sec;
+        ScopedSddlSecurity stopSec(SYS_ADMIN_ONLY_SDDL);
         g_ctx.ssh = RegisterServiceCtrlHandlerExW(SYS_SVC_NAME, ctrlHandler, nullptr);
         if (!g_ctx.ssh) return;
 
         g_ctx.stopEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         g_ctx.wakeEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        g_ctx.globalAgentStop = CreateEventW(sec.valid ? &sec.sa : nullptr, TRUE, FALSE, SYS_STOP_EVENT_NAME);
+        g_ctx.globalAgentStop = CreateEventW(stopSec.valid ? &stopSec.sa : nullptr, TRUE, FALSE, SYS_STOP_EVENT_NAME);
         if (g_ctx.globalAgentStop) ResetEvent(g_ctx.globalAgentStop);
 
         SERVICE_STATUS ss{};

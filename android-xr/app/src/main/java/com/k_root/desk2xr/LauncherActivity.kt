@@ -3787,16 +3787,21 @@ open class LauncherActivity : AppCompatActivity() {
             val flyProtected = (nowUp - StreamWindowRegistry.lastShellFlyoutTriggerUptimeMs) < 1800L ||
                 StreamWindowRegistry.isRecentlyCreatedEphemeral(flyoutUri, 1800L)
             lastRenderedFlyoutOpenHostKey = flyHostKey
-            lastRenderedFlyoutOpenState = flyOpenNow
             if (!flyOpenNow) {
+                lastRenderedFlyoutOpenState = false
                 if (!flyProtected) {
                     openOrSyncShellFlyoutWindow(false, 0, 0)
                 }
+            } else if (StreamWindowRegistry.isOpen(this, flyoutUri)) {
+                lastRenderedFlyoutOpenState = true
             } else if (!wasOpenOnSameHost && stageMode == "apps" && !StreamWindowRegistry.isFlyoutAutoOpenSuppressed()) {
+                lastRenderedFlyoutOpenState = true
                 val tb = res.shellTaskbar
                 val fw = (tb?.flyoutRight ?: 0) - (tb?.flyoutLeft ?: 0)
                 val fh = (tb?.flyoutBottom ?: 0) - (tb?.flyoutTop ?: 0)
                 openOrSyncShellFlyoutWindow(true, if (fw >= 80) fw else 680, if (fh >= 80) fh else 760)
+            } else if (StreamWindowRegistry.isFlyoutAutoOpenSuppressed() || stageMode != "apps") {
+                lastRenderedFlyoutOpenState = false
             }
             handleAppsModeNewWindowsAutoPop(hostKey, ip, res)
         }

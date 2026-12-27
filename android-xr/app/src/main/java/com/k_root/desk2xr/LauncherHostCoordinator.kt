@@ -594,10 +594,12 @@ internal fun LauncherActivity.maybeRunDeferredPostUnlockSetup(hostKey: String) {
             }
             isBusyTopology = true
             try {
+                var postUnlockSt = freshSt
                 if (resolveStageModeForHost(hostKey) == "apps") {
                     val (isoSt, isoRes) = ensureAppsModeDisplayIsolationSuspend(h, hostKey, tok, freshSt)
                     val useRes = isoRes ?: freshRes
                     if (isoSt != null) {
+                        postUnlockSt = isoSt
                         lastDisplayState = isoSt
                         updateDisplayControlUi(isoSt)
                     } else if (freshSt != null) {
@@ -622,6 +624,7 @@ internal fun LauncherActivity.maybeRunDeferredPostUnlockSetup(hostKey: String) {
                                 ip, port, tok, prof, freshSt, freshRes.monitors
                             )
                         }
+                        postUnlockSt = rSt
                         lastMonitors = rRes.monitors
                         recordHostMonitors(hostKey, rRes.monitors)
                         lastSources = rRes
@@ -645,6 +648,23 @@ internal fun LauncherActivity.maybeRunDeferredPostUnlockSetup(hostKey: String) {
                         }
                         renderSources(ip, freshRes)
                         updateBulkMonitorButton()
+                    }
+                }
+                if (hostKey !in autoBlackoutInitializedHosts) {
+                    autoBlackoutInitializedHosts.add(hostKey)
+                    val curSt = postUnlockSt
+                    if (curSt != null && !curSt.arOnlyMode && curSt.physicalActiveCount > 0 &&
+                        !curSt.physicalBlackout && hostKey !in explicitPhysicalLitHosts
+                    ) {
+                        val blkSt = runCatching {
+                            withContext(Dispatchers.IO) {
+                                Desk2XRProtocol.setPhysicalBlackout(ip, port, tok, true)
+                            }
+                        }.getOrNull()
+                        if (blkSt != null) {
+                            lastDisplayState = blkSt
+                            updateDisplayControlUi(blkSt)
+                        }
                     }
                 }
             } finally {
@@ -849,16 +869,20 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
             }
 
             if (activeHostKey.isNotEmpty() && activeHostKey !in autoBlackoutInitializedHosts) {
-                autoBlackoutInitializedHosts.add(activeHostKey)
-                val curSt = finalSt
-                if (curSt != null && !curSt.arOnlyMode && curSt.physicalActiveCount > 0 &&
-                    !curSt.physicalBlackout && activeHostKey !in explicitPhysicalLitHosts
-                ) {
-                    finalSt = runCatching {
-                        withContext(Dispatchers.IO) {
-                            Desk2XRProtocol.setPhysicalBlackout(activeHost.ip, activeHost.port, activeToken ?: "", true)
-                        }
-                    }.getOrDefault(curSt)
+                if (initiallySecure) {
+                    pendingPostUnlockSetupHosts.add(activeHostKey)
+                } else {
+                    autoBlackoutInitializedHosts.add(activeHostKey)
+                    val curSt = finalSt
+                    if (curSt != null && !curSt.arOnlyMode && curSt.physicalActiveCount > 0 &&
+                        !curSt.physicalBlackout && activeHostKey !in explicitPhysicalLitHosts
+                    ) {
+                        finalSt = runCatching {
+                            withContext(Dispatchers.IO) {
+                                Desk2XRProtocol.setPhysicalBlackout(activeHost.ip, activeHost.port, activeToken ?: "", true)
+                            }
+                        }.getOrDefault(curSt)
+                    }
                 }
             }
 

@@ -78,7 +78,7 @@ internal fun StreamPanelSession.startStreamLoop() {
         var consecutiveFailures = 0
         var consecutiveMissingCount = 0
         var hostAnnouncedShutdown = false
-        while (!stopFlag.get() && (surfaceReady || (isEphemeralFlyoutStream && !surfaceEverCreated))) {
+        while (!stopFlag.get() && (surfaceReady || ((isEphemeralFlyoutStream || isEphemeralSecureStream) && !surfaceEverCreated))) {
             val connAlive = AtomicBoolean(true)
             var sock: Socket? = null
             var localSendThread: Thread? = null
@@ -713,7 +713,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                     }
 
                     val hdrBytesKde2 = ByteArray(16)
-                    while (!stopFlag.get() && (surfaceReady || (isEphemeralFlyoutStream && !surfaceEverCreated))) {
+                    while (!stopFlag.get() && (surfaceReady || ((isEphemeralFlyoutStream || isEphemeralSecureStream) && !surfaceEverCreated))) {
                         if (!Desk2XRProtocol.readExact(input, magicBytes, 4)) break
                         val magic = ByteBuffer.wrap(magicBytes).order(ByteOrder.LITTLE_ENDIAN).getInt()
                         if (magic == Desk2XRProtocol.KDE2_MAGIC && negotiatedProtoV2) {
@@ -811,7 +811,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                                             }
                                             StreamWindowRegistry.notifyHostSecureDesktopState(
                                                 context = applicationContext,
-                                                hostKey = hostKey,
+                                                hostKey = hostKeyForRegistry(),
                                                 hostId = hostId,
                                                 hostName = hostName,
                                                 hostIp = hostIp,
@@ -926,7 +926,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                             }
                             StreamWindowRegistry.notifyHostSecureDesktopState(
                                 context = applicationContext,
-                                hostKey = hostKey,
+                                hostKey = hostKeyForRegistry(),
                                 hostId = hostId,
                                 hostName = hostName,
                                 hostIp = hostIp,
@@ -986,7 +986,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                             persistHostCodecFallback(deliveredCodec)
                         }
                         if ((codec == null || resChanged || w != codecWidth || h != codecHeight || isAv1 != codecIsAv1 || isHevc != codecIsHevc || is10Bit != codecIs10Bit) && isKey) {
-                            if (!surfaceReady && isEphemeralFlyoutStream && !surfaceEverCreated) {
+                            if (!surfaceReady && (isEphemeralFlyoutStream || isEphemeralSecureStream) && !surfaceEverCreated) {
                                 val waitDeadline = SystemClock.uptimeMillis() + 1500L
                                 while (!surfaceReady && !stopFlag.get() && SystemClock.uptimeMillis() < waitDeadline) {
                                     Thread.sleep(2L)
@@ -994,7 +994,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                             }
                             val activeSurf = currentSurface
                             if (!surfaceReady || activeSurf == null || !activeSurf.isValid) {
-                                if (isEphemeralFlyoutStream) {
+                                if (isEphemeralFlyoutStream || isEphemeralSecureStream) {
                                     break
                                 }
                             } else if (isAv1) {
@@ -1165,7 +1165,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                             }
                         }
                     }
-                    val canContinue = (surfaceReady || (isEphemeralFlyoutStream && !surfaceEverCreated))
+                    val canContinue = (surfaceReady || ((isEphemeralFlyoutStream || isEphemeralSecureStream) && !surfaceEverCreated))
                     if (!stopFlag.get() && canContinue && !shouldCloseWindow && !pendingHandover &&
                         sessionPackets > 0 && sessionDecodedFrames == 0 && !sessionDecoderReady && reqCodec != "h264"
                     ) {
@@ -1211,16 +1211,16 @@ internal fun StreamPanelSession.startStreamLoop() {
                 try { localSendThread?.join(300) } catch (_: Exception) {}
             }
 
-            if (stopFlag.get() || (!surfaceReady && !(isEphemeralFlyoutStream && !surfaceEverCreated))) break
+            if (stopFlag.get() || (!surfaceReady && !((isEphemeralFlyoutStream || isEphemeralSecureStream) && !surfaceEverCreated))) break
             if (shouldCloseWindow) {
-                StreamWindowRegistry.notifySourceInvalidated(hostKey)
+                StreamWindowRegistry.notifySourceInvalidated(hostKeyForRegistry())
                 mainHandler.post { closeSelfWindow() }
                 break
             }
             if ((isEphemeralFlyoutStream || isEphemeralSecureStream) && !pendingHandover) {
                 android.util.Log.i("Desk2XR", "Ephemeral stream ended [$hostName $srcType:$srcId frames=$sessionDecodedFrames]; closing without retry")
                 ephemeralClosedRemotely = true
-                StreamWindowRegistry.notifySourceInvalidated(hostKey)
+                StreamWindowRegistry.notifySourceInvalidated(hostKeyForRegistry())
                 mainHandler.post { closeSelfWindow() }
                 break
             }
@@ -1228,7 +1228,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                 val stillUp = Desk2XRProtocol.fetchHostInfo(hostIp, hostPort, 450) != null
                 if (!stillUp) {
                     android.util.Log.i("Desk2XR", "Host shutdown confirmed by signal loss [$hostName $srcType:$srcId]; closing immediately")
-                    StreamWindowRegistry.notifySourceInvalidated(hostKey)
+                    StreamWindowRegistry.notifySourceInvalidated(hostKeyForRegistry())
                     mainHandler.post { closeSelfWindow() }
                     break
                 }

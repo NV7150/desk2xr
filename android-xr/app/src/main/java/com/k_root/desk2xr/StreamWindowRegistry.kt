@@ -1088,6 +1088,10 @@ object StreamWindowRegistry {
                 }
             } else {
                 lastSecureTriggerUptimeByHost[hostKey] = now
+                val flyoutUri = buildUri(hostKey, "shell", "flyout")
+                if (isOpen(appCtx, flyoutUri)) {
+                    close(appCtx, flyoutUri)
+                }
                 if (openMonitorCountForHost(hostKey) == 0 &&
                     !isOpen(appCtx, secureUri) &&
                     hostIp.isNotEmpty() && token.isNotEmpty()
@@ -1095,10 +1099,6 @@ object StreamWindowRegistry {
                     val cooldownUntil = secureAutoOpenInFlightUntilMs[hostKey] ?: 0L
                     if (now >= cooldownUntil) {
                         secureAutoOpenInFlightUntilMs[hostKey] = now + 650L
-                        val flyoutUri = buildUri(hostKey, "shell", "flyout")
-                        if (isOpen(appCtx, flyoutUri)) {
-                            close(appCtx, flyoutUri)
-                        }
                         val effW = primaryW.coerceIn(1024, 3840)
                         val effH = primaryH.coerceIn(640, 2160)
                         val fastSecureCodec = "h264"
@@ -1172,6 +1172,12 @@ object StreamWindowRegistry {
                             try {
                                 launchCtx.startActivity(intent, opts.toBundle())
                             } catch (t: Throwable) {
+                                val key = secureUri.toString()
+                                val curPend = pendingLaunches[key]
+                                if (curPend != null && curPend.seq == seq) {
+                                    pendingLaunches.remove(key, curPend)
+                                }
+                                secureAutoOpenInFlightUntilMs[hostKey] = SystemClock.uptimeMillis() + 250L
                                 android.util.Log.w("Desk2XR", "Failed to auto-open secure desktop window: ${t.message}")
                             }
                         }

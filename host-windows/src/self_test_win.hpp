@@ -1895,6 +1895,90 @@ inline int run_self_test() {
         std::printf("PASS [CrashRecoveryFailSafe]: non-inheritable SDDL restore lock, system-agent hook, and crash-guard handshake verified\n");
     }
 
+    // SysBridge SDDL ACL least-privilege self-test
+    {
+        ScopedSddlSecurity adminSec(SYS_ADMIN_ONLY_SDDL);
+        ScopedSddlSecurity pipeSec(SYS_PIPE_CLIENT_SDDL);
+        if (!adminSec.valid || !pipeSec.valid) {
+            std::fprintf(stderr, "FAIL [SysBridgeSddlAcl]: failed to parse SDDL strings (admin=%d pipe=%d)\n",
+                         adminSec.valid ? 1 : 0, pipeSec.valid ? 1 : 0);
+            return 120;
+        }
+
+        BYTE sidSy[SECURITY_MAX_SID_SIZE]{};
+        BYTE sidBa[SECURITY_MAX_SID_SIZE]{};
+        BYTE sidAu[SECURITY_MAX_SID_SIZE]{};
+        DWORD cbSy = sizeof(sidSy), cbBa = sizeof(sidBa), cbAu = sizeof(sidAu);
+        if (!CreateWellKnownSid(WinLocalSystemSid, nullptr, sidSy, &cbSy) ||
+            !CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sidBa, &cbBa) ||
+            !CreateWellKnownSid(WinAuthenticatedUserSid, nullptr, sidAu, &cbAu)) {
+            std::fprintf(stderr, "FAIL [SysBridgeSddlAcl]: CreateWellKnownSid failed\n");
+            return 121;
+        }
+
+        auto inspectDacl = [](PSECURITY_DESCRIPTOR sd, PSID sy, PSID ba, PSID au,
+                              bool& outHasSyGa, bool& outHasBaGa, bool& outHasAu, ACCESS_MASK& outAuMask) -> bool {
+            BOOL daclPresent = FALSE;
+            BOOL daclDefaulted = FALSE;
+            PACL pDacl = nullptr;
+            if (!GetSecurityDescriptorDacl(sd, &daclPresent, &pDacl, &daclDefaulted) || !daclPresent || !pDacl) {
+                return false;
+            }
+            outHasSyGa = false;
+            outHasBaGa = false;
+            outHasAu = false;
+            outAuMask = 0;
+            ACL_SIZE_INFORMATION info{};
+            if (!GetAclInformation(pDacl, &info, sizeof(info), AclSizeInformation)) {
+                return false;
+            }
+            for (DWORD i = 0; i < info.AceCount; ++i) {
+                LPVOID pAce = nullptr;
+                if (!GetAce(pDacl, i, &pAce) || !pAce) continue;
+                auto* hdr = reinterpret_cast<ACE_HEADER*>(pAce);
+                if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+                auto* allowed = reinterpret_cast<ACCESS_ALLOWED_ACE*>(pAce);
+                PSID aceSid = reinterpret_cast<PSID>(&allowed->SidStart);
+                if (EqualSid(aceSid, sy) && (allowed->Mask & GENERIC_ALL) == GENERIC_ALL) {
+                    outHasSyGa = true;
+                }
+                if (EqualSid(aceSid, ba) && (allowed->Mask & GENERIC_ALL) == GENERIC_ALL) {
+                    outHasBaGa = true;
+                }
+                if (EqualSid(aceSid, au)) {
+                    outHasAu = true;
+                    outAuMask |= allowed->Mask;
+                }
+            }
+            return true;
+        };
+
+        bool adminSyGa = false, adminBaGa = false, adminHasAu = false;
+        ACCESS_MASK adminAuMask = 0;
+        if (!inspectDacl(adminSec.sd, sidSy, sidBa, sidAu, adminSyGa, adminBaGa, adminHasAu, adminAuMask) ||
+            !adminSyGa || !adminBaGa || adminHasAu) {
+            std::fprintf(stderr, "FAIL [SysBridgeSddlAcl]: admin SDDL mismatch (sy=%d ba=%d au=%d mask=0x%08lx)\n",
+                         adminSyGa ? 1 : 0, adminBaGa ? 1 : 0, adminHasAu ? 1 : 0, static_cast<unsigned long>(adminAuMask));
+            return 122;
+        }
+
+        bool pipeSyGa = false, pipeBaGa = false, pipeHasAu = false;
+        ACCESS_MASK pipeAuMask = 0;
+        const ACCESS_MASK forbiddenAuPipeMask =
+            GENERIC_ALL | WRITE_DAC | WRITE_OWNER | DELETE | FILE_CREATE_PIPE_INSTANCE;
+        const ACCESS_MASK requiredAuPipeMask = GENERIC_READ | GENERIC_WRITE;
+        if (!inspectDacl(pipeSec.sd, sidSy, sidBa, sidAu, pipeSyGa, pipeBaGa, pipeHasAu, pipeAuMask) ||
+            !pipeSyGa || !pipeBaGa || !pipeHasAu ||
+            (pipeAuMask & forbiddenAuPipeMask) != 0 ||
+            (pipeAuMask & requiredAuPipeMask) != requiredAuPipeMask) {
+            std::fprintf(stderr, "FAIL [SysBridgeSddlAcl]: pipe SDDL mismatch (sy=%d ba=%d au=%d mask=0x%08lx)\n",
+                         pipeSyGa ? 1 : 0, pipeBaGa ? 1 : 0, pipeHasAu ? 1 : 0, static_cast<unsigned long>(pipeAuMask));
+            return 123;
+        }
+
+        std::printf("PASS [SysBridgeSddlAcl]: admin-only stop event and least-privilege pipe SDDL verified\n");
+    }
+
     // Zero-toggle FPS relative mouse, KVM raw 1:1 sensor scaling, HWND elevation cache, MMCSS, and WSASend scatter-gather self-tests
     {
         // 1. evaluate_stream_cursor_locked truth table
