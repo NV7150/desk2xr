@@ -299,6 +299,43 @@ func runSelfTest() -> Int32 {
     }
     print("PASS [XrMediaHub] D2XMediaCoreBridge, AVAssetWriter fMP4, loopback HTTP (421/403/200/WAV), and --mcp verified")
 
+    // 11. macOS App Window popup selection, Dock parser, and sourceRect clamp self-tests
+    do {
+        let tgtBounds = CGRect(x: 100, y: 80, width: 1000, height: 700)
+        let snaps = [
+            MacWindowSnapshot(windowID: 20, pid: 42, layer: 101, ownerName: "SampleApp", title: "Menu", alpha: 1.0, bounds: CGRect(x: 150, y: 120, width: 220, height: 180)),
+            MacWindowSnapshot(windowID: 21, pid: 42, layer: 0, ownerName: "SampleApp", title: "Sheet", alpha: 1.0, bounds: CGRect(x: 240, y: 200, width: 420, height: 260)),
+            MacWindowSnapshot(windowID: 22, pid: 99, layer: 101, ownerName: "JapaneseIM", title: "Candidate", alpha: 1.0, bounds: CGRect(x: 200, y: 650, width: 260, height: 140)),
+            MacWindowSnapshot(windowID: 23, pid: 77, layer: 0, ownerName: "OtherApp", title: "Other", alpha: 1.0, bounds: CGRect(x: 120, y: 100, width: 800, height: 600)),
+            MacWindowSnapshot(windowID: 24, pid: 42, layer: 101, ownerName: "SampleApp", title: "Tiny", alpha: 1.0, bounds: CGRect(x: 120, y: 100, width: 8, height: 8)),
+            MacWindowSnapshot(windowID: 25, pid: 42, layer: 101, ownerName: "SampleApp", title: "Invisible", alpha: 0.0, bounds: CGRect(x: 120, y: 100, width: 200, height: 100)),
+            MacWindowSnapshot(windowID: 10, pid: 42, layer: 0, ownerName: "SampleApp", title: "Main", alpha: 1.0, bounds: tgtBounds),
+        ]
+        let popups = DisplayManager.selectPopupWindowIDs(targetWindowID: 10, targetPid: 42, targetBounds: tgtBounds, allWindows: snaps, excludePid: 9999)
+        guard popups == [20, 21, 22] else {
+            fputs("FAIL [AppWindowMac]: popup selection mismatch \(popups)\n", stderr)
+            return 1
+        }
+        let dockSample: [[String: Any]] = [
+            ["tile-data": ["file-label": "Finder", "file-data": ["_CFURLString": "file:///System/Library/CoreServices/Finder.app/"]]],
+            ["tile-data": ["file-label": "Safari", "file-data": ["_CFURLString": "file:///System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/"]]],
+        ]
+        let parsedDock = DisplayManager.parseDockPersistentApps(dockSample)
+        guard parsedDock.count == 2, parsedDock[0].name == "Finder", parsedDock[1].name == "Safari" else {
+            fputs("FAIL [AppWindowMac]: dock parser mismatch \(parsedDock)\n", stderr)
+            return 1
+        }
+        let localSr = VideoStreamPipeline.computeDisplayLocalSourceRect(
+            windowFrame: CGRect(x: 1920 + 200, y: 100, width: 1200, height: 800),
+            displayBounds: CGRect(x: 1920, y: 0, width: 1920, height: 1080)
+        )
+        guard localSr.origin.x == 200, localSr.origin.y == 100, localSr.width == 1200, localSr.height == 800 else {
+            fputs("FAIL [AppWindowMac]: sourceRect clamp mismatch \(localSr)\n", stderr)
+            return 1
+        }
+        print("PASS [AppWindowMac]: popup selection, Dock plist parser, and display-local sourceRect verified")
+    }
+
     if runE2eTest() != 0 {
         return 1
     }

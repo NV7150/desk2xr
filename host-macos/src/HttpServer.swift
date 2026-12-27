@@ -321,6 +321,125 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             return
         }
 
+        if method == "GET" && path == "/api/window/thumbnail" {
+            let id = queryParam(target, "id")
+            let reqW = Int(queryParam(target, "w")) ?? 320
+            guard let win = DisplayManager.shared.resolveWindow(id: id) else {
+                sendHttpJson(fd: fd, status: 404, reason: "Not Found", json: "{\"ok\":false,\"error\":\"not_found\"}")
+                return
+            }
+            let sem = DispatchSemaphore(value: 0)
+            var jpegData: Data?
+            Task {
+                jpegData = await DisplayManager.shared.captureWindowThumbnailJpeg(windowID: win.windowID, maxW: reqW)
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 2.0)
+            if let jpg = jpegData, !jpg.isEmpty {
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpg.count)\r\nConnection: close\r\n\r\n"
+                _ = sendAll(fd: fd, data: Data(hdr.utf8))
+                _ = sendAll(fd: fd, data: jpg)
+            } else {
+                sendHttpJson(fd: fd, status: 404, reason: "Not Found", json: "{\"ok\":false,\"error\":\"thumbnail_unavailable\"}")
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/window/close" {
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            var ids: [String] = []
+            if let arr = obj["ids"] as? [String] {
+                ids = arr
+            } else if let single = obj["id"] as? String, !single.isEmpty {
+                ids = [single]
+            }
+            var closed = 0
+            for wid in ids {
+                if DisplayManager.shared.closeWindow(id: wid) {
+                    closed += 1
+                }
+            }
+            sendHttpJson(fd: fd, status: 200, reason: "OK", json: "{\"ok\":true,\"closed\":\(closed)}")
+            return
+        }
+
+        if method == "GET" && path == "/api/shell/taskbar/icon" {
+            let appId = queryParam(target, "app_id")
+            let name = queryParam(target, "name")
+            let sz = Int(queryParam(target, "size")) ?? 64
+            if let png = DisplayManager.shared.captureAppIconPng(appId: appId, name: name, sizePx: sz), !png.isEmpty {
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: \(png.count)\r\nConnection: close\r\n\r\n"
+                _ = sendAll(fd: fd, data: Data(hdr.utf8))
+                _ = sendAll(fd: fd, data: png)
+            } else {
+                sendHttpJson(fd: fd, status: 404, reason: "Not Found", json: "{\"ok\":false,\"error\":\"icon_unavailable\"}")
+            }
+            return
+        }
+
+        if method == "POST" && path == "/api/shell/taskbar/action" {
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            let kind = (obj["kind"] as? String) ?? ""
+            let appId = (obj["app_id"] as? String) ?? ""
+            let appName = (obj["name"] as? String) ?? ""
+            let button = (obj["button"] as? String) ?? "left"
+            let winId = (obj["window_id"] as? String) ?? ""
+            if kind == "app" && button == "left" {
+                if !winId.isEmpty, let w = DisplayManager.shared.resolveWindow(id: winId) {
+                    let ok = DisplayManager.shared.activateAndRaiseWindow(windowID: w.windowID)
+                    sendHttpJson(fd: fd, status: 200, reason: "OK", json: "{\"ok\":\(ok ? "true" : "false")}")
+                    return
+                }
+                let ok = DisplayManager.shared.launchPinnedApp(appId: appId, name: appName)
+                sendHttpJson(fd: fd, status: 200, reason: "OK", json: "{\"ok\":\(ok ? "true" : "false")}")
+                return
+            }
+            sendHttpJson(fd: fd, status: 200, reason: "OK", json: "{\"ok\":false,\"error\":\"unsupported_action\"}")
+            return
+        }
+
+        if method == "GET" && path == "/api/shell/taskbar/menu" {
+            let appId = queryParam(target, "app_id")
+            let name = queryParam(target, "name")
+            let dockApps = DisplayManager.shared.enumerateDockPinnedApps()
+            let appKey = appId.lowercased()
+            let nameKey = name.lowercased()
+            let matchedDock = dockApps.first(where: {
+                (!appKey.isEmpty && $0.appId.lowercased() == appKey) ||
+                (!nameKey.isEmpty && $0.name.lowercased() == nameKey)
+            })
+            let pinned = (matchedDock != nil)
+            let resolvedName = matchedDock?.name ?? name
+            let resolvedAppId = matchedDock?.appId ?? appId
+            let wins = DisplayManager.shared.enumerateWindows()
+            let wIds = wins.filter { w in
+                if let bid = NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier?.lowercased(),
+                   !resolvedAppId.isEmpty && bid == resolvedAppId.lowercased() {
+                    return true
+                }
+                return !resolvedName.isEmpty && w.processName.lowercased() == resolvedName.lowercased()
+            }.map { "\"\(jsonEscape($0.id))\"" }.joined(separator: ",")
+            sendHttpJson(
+                fd: fd, status: 200, reason: "OK",
+                json: "{\"ok\":true,\"app_id\":\"\(jsonEscape(resolvedAppId))\",\"app_name\":\"\(jsonEscape(resolvedName))\",\"pinned\":\(pinned ? "true" : "false"),\"can_pin\":false,\"window_ids\":[\(wIds)],\"sections\":[]}"
+            )
+            return
+        }
+
+        if method == "POST" && path == "/api/shell/taskbar/menu/invoke" {
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            let action = (obj["action"] as? String) ?? ""
+            let appId = (obj["app_id"] as? String) ?? ""
+            let appName = (obj["name"] as? String) ?? ""
+            if action == "launch_app" {
+                let ok = DisplayManager.shared.launchPinnedApp(appId: appId, name: appName)
+                sendHttpJson(fd: fd, status: 200, reason: "OK", json: "{\"ok\":\(ok ? "true" : "false")}")
+                return
+            }
+            sendHttpJson(fd: fd, status: 200, reason: "OK", json: "{\"ok\":false,\"error\":\"unsupported_action\"}")
+            return
+        }
+
         if method == "POST" && path == "/api/window/resize" {
             let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
             let id = (obj["id"] as? String) ?? ""
@@ -917,6 +1036,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
 
         var targetDisplayId: CGDirectDisplayID = CGMainDisplayID()
         var targetWindowId: CGWindowID? = nil
+        var targetWindowPid: Int32 = 0
         var streamLabel = id
         var initialBounds = CGDisplayBounds(targetDisplayId)
 
@@ -926,6 +1046,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
                 return
             }
             targetWindowId = win.windowID
+            targetWindowPid = win.pid
             streamLabel = win.id
             initialBounds = DisplayManager.shared.windowBounds(windowID: win.windowID) ?? CGRect(x: win.x, y: win.y, width: win.width, height: win.height)
         } else {
@@ -994,9 +1115,35 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             }
         }
 
+        let sendEphemeralCloseAndDie: () -> Void = {
+            aliveLock.lock()
+            let wasAlive = sessionAlive
+            sessionAlive = false
+            aliveLock.unlock()
+            guard wasAlive else { return }
+            let closeHdr: Data
+            if useProtoV2 {
+                frameSeq &+= 1
+                if frameSeq == 0 { frameSeq = 1 }
+                closeHdr = ProtoV2.encodeKdv2Header(
+                    flags: KdvFlag.ephemeralStreamClose,
+                    width: 0, height: 0, codecId: useHevc ? 1 : 0, abrTier: abr.tier,
+                    frameId: frameSeq, ptsUs: 0, hostSendTsUs: 0, payloadLen: 0
+                )
+            } else {
+                closeHdr = KdvHeader(flags: KdvFlag.ephemeralStreamClose, width: 0, height: 0, ptsUs: 0, payloadLen: 0).encode()
+            }
+            sendLock.lock()
+            _ = self.sendAll(fd: fd, data: closeHdr)
+            sendLock.unlock()
+            Darwin.shutdown(fd, SHUT_RDWR)
+            finishSem.signal()
+        }
+
         let pipeline = VideoStreamPipeline(
             displayID: targetDisplayId,
             windowID: targetWindowId,
+            windowPid: targetWindowPid,
             fps: fpsReq,
             bitrate: brReq,
             useHevc: useHevc,
@@ -1057,6 +1204,10 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             onError: { errMsg in
                 HostLogger.shared.warn("[stream] \(errMsg)")
                 markDead()
+            },
+            onWindowClosed: {
+                HostLogger.shared.info("[stream] Target window closed: \(streamLabel)")
+                sendEphemeralCloseAndDie()
             }
         )
 
@@ -1083,8 +1234,18 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             onFeedback: handleFeedback,
             onDeckAction: handleDeck,
             onForceKeyframe: { pipeline.forceKeyframe() },
-            onWindowFocus: { focused in pipeline.setWindowFocused(focused) },
-            onUserInput: { pipeline.noteUserInput() },
+            onWindowFocus: { focused in
+                pipeline.setWindowFocused(focused)
+                if focused, let wid = targetWindowId {
+                    DisplayManager.shared.activateAndRaiseWindowThrottled(windowID: wid)
+                }
+            },
+            onUserInput: {
+                pipeline.noteUserInput()
+                if let wid = targetWindowId {
+                    DisplayManager.shared.activateAndRaiseWindowThrottled(windowID: wid)
+                }
+            },
             boundsProvider: liveBoundsFn
         )
 
@@ -1211,9 +1372,16 @@ final class Desk2XRHttpServer: @unchecked Sendable {
                     let decoded = pktData.withUnsafeBytes { KdiPacket.decode(from: $0) }
                     if let pkt = decoded {
                         if pkt.cmd == KdiCmd.windowFocus {
-                            pipeline.setWindowFocused(pkt.buttonOrDelta != 0)
+                            let focused = (pkt.buttonOrDelta != 0)
+                            pipeline.setWindowFocused(focused)
+                            if focused, let wid = targetWindowId {
+                                DisplayManager.shared.activateAndRaiseWindowThrottled(windowID: wid)
+                            }
                         } else if pkt.cmd != KdiCmd.requestIdr {
                             pipeline.noteUserInput()
+                            if let wid = targetWindowId {
+                                DisplayManager.shared.activateAndRaiseWindowThrottled(windowID: wid)
+                            }
                         }
                         inputInjector.handlePacket(pkt, displayBounds: udpTarget.currentBounds()) {
                             pipeline.forceKeyframe()

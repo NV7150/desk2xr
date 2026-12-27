@@ -17,6 +17,22 @@ struct MacWindowInfo {
     var height: Int
 }
 
+struct MacWindowSnapshot {
+    let windowID: CGWindowID
+    let pid: Int32
+    let layer: Int
+    let ownerName: String
+    let title: String
+    let alpha: Double
+    let bounds: CGRect
+}
+
+struct MacDockApp {
+    let appId: String
+    let name: String
+    let bundlePath: String
+}
+
 struct MacMonitorInfo {
     var id: String
     var displayID: CGDirectDisplayID
@@ -47,6 +63,10 @@ final class DisplayManager: @unchecked Sendable {
     private var blackoutWindows: [NSWindow] = []
     private var savedPhysicalMainId: CGDirectDisplayID = 0
     private var virtualCountBeforeAr: Int = 0
+    private var dockAppsCache: [MacDockApp] = []
+    private var dockAppsCacheNs: UInt64 = 0
+    private var lastActivateWindowId: CGWindowID = 0
+    private var lastActivateNs: UInt64 = 0
 
     private init() {}
 
@@ -202,6 +222,181 @@ final class DisplayManager: @unchecked Sendable {
         return rect
     }
 
+    func foregroundWindowId(windows: [MacWindowInfo]) -> String {
+        if let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           let match = windows.first(where: { $0.pid == frontPid }) {
+            return match.id
+        }
+        return windows.first?.id ?? ""
+    }
+
+    static func selectPopupWindowIDs(
+        targetWindowID: CGWindowID,
+        targetPid: Int32,
+        targetBounds: CGRect,
+        allWindows: [MacWindowSnapshot],
+        excludePid: Int32 = ProcessInfo.processInfo.processIdentifier
+    ) -> [CGWindowID] {
+        guard targetBounds.width >= 16, targetBounds.height >= 16 else { return [] }
+        let targetArea = targetBounds.width * targetBounds.height
+        let expanded = targetBounds.insetBy(dx: -8, dy: -8)
+        let imeExpanded = targetBounds.insetBy(dx: -160, dy: -160)
+        let imeOwnerTokens = [
+            "InputMethod", "JapaneseIM", "TextInput", "Candidate",
+            "Kotoeri", "GoogleJapaneseInput", "ATOK"
+        ]
+        var seenTarget = false
+        var out: [CGWindowID] = []
+        for w in allWindows {
+            if w.windowID == targetWindowID {
+                seenTarget = true
+                continue
+            }
+            if w.pid == excludePid { continue }
+            if w.bounds.width < 16 || w.bounds.height < 16 || w.alpha <= 0.01 { continue }
+
+            let isSamePidOverlay = (w.pid == targetPid && w.layer > 0)
+            let isSamePidChildDialog = (
+                w.pid == targetPid &&
+                w.layer == 0 &&
+                !seenTarget &&
+                w.bounds.intersects(expanded) &&
+                (w.bounds.width * w.bounds.height) < targetArea
+            )
+            let isImePopup = (
+                w.layer > 0 &&
+                w.bounds.intersects(imeExpanded) &&
+                imeOwnerTokens.contains(where: { w.ownerName.contains($0) })
+            )
+            if isSamePidOverlay || isSamePidChildDialog || isImePopup {
+                out.append(w.windowID)
+                if out.count >= 16 { break }
+            }
+        }
+        return out
+    }
+
+    func collectPopupWindowIDs(targetWindowID: CGWindowID, targetPid: Int32, targetBounds: CGRect) -> [CGWindowID] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var snaps: [MacWindowSnapshot] = []
+        snaps.reserveCapacity(list.count)
+        for info in list {
+            guard let wid = info[kCGWindowNumber as String] as? UInt32 else { continue }
+            let pid = (info[kCGWindowOwnerPID as String] as? Int32) ?? 0
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+            let owner = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            let title = (info[kCGWindowName as String] as? String) ?? ""
+            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+            guard let bDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bDict as CFDictionary) else { continue }
+            snaps.append(MacWindowSnapshot(
+                windowID: CGWindowID(wid),
+                pid: pid,
+                layer: layer,
+                ownerName: owner,
+                title: title,
+                alpha: alpha,
+                bounds: rect
+            ))
+        }
+        return Self.selectPopupWindowIDs(
+            targetWindowID: targetWindowID,
+            targetPid: targetPid,
+            targetBounds: targetBounds,
+            allWindows: snaps
+        )
+    }
+
+    static func parseDockPersistentApps(_ persistentApps: [[String: Any]]) -> [MacDockApp] {
+        var result: [MacDockApp] = []
+        var seenIds = Set<String>()
+        for entry in persistentApps {
+            guard let tileData = entry["tile-data"] as? [String: Any] else { continue }
+            let fileData = tileData["file-data"] as? [String: Any]
+            guard let rawUrlStr = fileData?["_CFURLString"] as? String, !rawUrlStr.isEmpty else { continue }
+            let resolvedPath: String
+            if let url = URL(string: rawUrlStr), url.isFileURL {
+                resolvedPath = url.path
+            } else if let decoded = rawUrlStr.removingPercentEncoding {
+                resolvedPath = decoded.hasPrefix("file://") ? String(decoded.dropFirst(7)) : decoded
+            } else {
+                continue
+            }
+            let trimmedPath = resolvedPath.hasSuffix("/") ? String(resolvedPath.dropLast()) : resolvedPath
+            guard !trimmedPath.isEmpty else { continue }
+            let baseName = URL(fileURLWithPath: trimmedPath).deletingPathExtension().lastPathComponent
+            let label = ((tileData["file-label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = label.isEmpty ? baseName : label
+            let bundleId = Bundle(path: trimmedPath)?.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let appId = (bundleId != nil && !bundleId!.isEmpty) ? bundleId! : baseName.lowercased()
+            guard !appId.isEmpty, !displayName.isEmpty, !seenIds.contains(appId.lowercased()) else { continue }
+            seenIds.insert(appId.lowercased())
+            result.append(MacDockApp(appId: appId, name: displayName, bundlePath: trimmedPath))
+        }
+        return result
+    }
+
+    func enumerateDockPinnedApps() -> [MacDockApp] {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        if !dockAppsCache.isEmpty && (nowNs &- dockAppsCacheNs) < 10_000_000_000 {
+            let cached = dockAppsCache
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        var apps: [MacDockApp] = []
+        let plistPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Preferences/com.apple.dock.plist")
+        if let dict = NSDictionary(contentsOfFile: plistPath) as? [String: Any],
+           let persistent = dict["persistent-apps"] as? [[String: Any]] {
+            apps = Self.parseDockPersistentApps(persistent)
+        }
+        if !apps.contains(where: { $0.appId.lowercased() == "com.apple.finder" }) {
+            let finderPath = "/System/Library/CoreServices/Finder.app"
+            if FileManager.default.fileExists(atPath: finderPath) {
+                apps.insert(MacDockApp(appId: "com.apple.finder", name: "Finder", bundlePath: finderPath), at: 0)
+            }
+        }
+        lock.lock()
+        dockAppsCache = apps
+        dockAppsCacheNs = nowNs
+        lock.unlock()
+        return apps
+    }
+
+    private func resolveDockAppUrl(appId: String, name: String) -> URL? {
+        if !appId.isEmpty, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: appId) {
+            return url
+        }
+        let dockApps = enumerateDockPinnedApps()
+        if !appId.isEmpty,
+           let matched = dockApps.first(where: { $0.appId.caseInsensitiveCompare(appId) == .orderedSame }),
+           FileManager.default.fileExists(atPath: matched.bundlePath) {
+            return URL(fileURLWithPath: matched.bundlePath)
+        }
+        if !name.isEmpty,
+           let matched = dockApps.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }),
+           FileManager.default.fileExists(atPath: matched.bundlePath) {
+            return URL(fileURLWithPath: matched.bundlePath)
+        }
+        return nil
+    }
+
+    func launchPinnedApp(appId: String, name: String) -> Bool {
+        guard let url = resolveDockAppUrl(appId: appId, name: name) else { return false }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, err in
+            if let err = err {
+                HostLogger.shared.warn("[apps] Failed to launch \(appId): \(err.localizedDescription)")
+            }
+        }
+        return true
+    }
+
     func captureWindowThumbnailJpeg(windowID: CGWindowID, maxW: Int) async -> Data? {
         guard CGPreflightScreenCaptureAccess() else { return nil }
         do {
@@ -272,6 +467,7 @@ final class DisplayManager: @unchecked Sendable {
             "}"
         }.joined(separator: ",")
         let wins = enumerateWindows()
+        let fgId = foregroundWindowId(windows: wins)
         let winItems = wins.map { w in
             "{" +
             "\"id\":\"\(jsonEscape(w.id))\"," +
@@ -281,7 +477,47 @@ final class DisplayManager: @unchecked Sendable {
             "\"minimized\":false,\"resizable\":true" +
             "}"
         }.joined(separator: ",")
-        return "{\"monitors\":[\(items)],\"windows\":[\(winItems)]}" 
+
+        var winIdsByBundleId: [String: [String]] = [:]
+        var winIdsByProcess: [String: [String]] = [:]
+        for w in wins {
+            let pKey = w.processName.lowercased()
+            if !pKey.isEmpty {
+                winIdsByProcess[pKey, default: []].append(w.id)
+            }
+            if let bid = NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier?.lowercased(), !bid.isEmpty {
+                winIdsByBundleId[bid, default: []].append(w.id)
+            }
+        }
+
+        let dockApps = enumerateDockPinnedApps()
+        let tbItems = dockApps.map { app -> String in
+            let appKey = app.appId.lowercased()
+            let nameKey = app.name.lowercased()
+            let matchedIds = winIdsByBundleId[appKey] ?? winIdsByProcess[nameKey] ?? []
+            let wIdsJson = matchedIds.map { "\"\(jsonEscape($0))\"" }.joined(separator: ",")
+            let running = !matchedIds.isEmpty
+            return "{" +
+                   "\"kind\":\"app\"," +
+                   "\"app_id\":\"\(jsonEscape(app.appId))\"," +
+                   "\"name\":\"\(jsonEscape(app.name))\"," +
+                   "\"cx\":0,\"cy\":0," +
+                   "\"running\":\(running ? "true" : "false")," +
+                   "\"pinned\":true," +
+                   "\"window_ids\":[\(wIdsJson)]" +
+                   "}"
+        }.joined(separator: ",")
+
+        let shellTaskbarJson = "{" +
+            "\"available\":true," +
+            "\"dock_stream_available\":false," +
+            "\"monitor_id\":\"\"," +
+            "\"width\":0,\"height\":0," +
+            "\"tray_left\":0,\"tray_top\":0,\"tray_right\":0,\"tray_bottom\":0," +
+            "\"flyout_open\":false," +
+            "\"items\":[\(tbItems)]" +
+            "}"
+        return "{\"monitors\":[\(items)],\"windows\":[\(winItems)],\"foreground_window_id\":\"\(jsonEscape(fgId))\",\"shell_taskbar\":\(shellTaskbarJson)}" 
     }
 
     func stateJson() -> String {
@@ -720,12 +956,7 @@ final class DisplayManager: @unchecked Sendable {
         }
     }
 
-    func captureWindowIconPng(id: String, sizePx: Int) -> Data? {
-        guard let win = resolveWindow(id: id),
-              let app = NSRunningApplication(processIdentifier: win.pid),
-              let icon = app.icon else {
-            return nil
-        }
+    private func renderIconPng(_ icon: NSImage, sizePx: Int) -> Data? {
         let targetPx = max(32, min(128, sizePx))
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
@@ -748,21 +979,29 @@ final class DisplayManager: @unchecked Sendable {
         return rep.representation(using: .png, properties: [:])
     }
 
-    func resizeWindow(id: String, width: Int, height: Int) -> (ok: Bool, appliedW: Int, appliedH: Int, changed: Bool, resizable: Bool, error: String) {
-        guard let win = resolveWindow(id: id) else {
-            return (false, 0, 0, false, false, "window_not_found")
+    func captureWindowIconPng(id: String, sizePx: Int) -> Data? {
+        guard let win = resolveWindow(id: id),
+              let app = NSRunningApplication(processIdentifier: win.pid),
+              let icon = app.icon else {
+            return nil
         }
-        guard AXIsProcessTrusted() else {
-            return (true, win.width, win.height, false, false, "")
-        }
+        return renderIconPng(icon, sizePx: sizePx)
+    }
+
+    func captureAppIconPng(appId: String, name: String, sizePx: Int) -> Data? {
+        guard let url = resolveDockAppUrl(appId: appId, name: name) else { return nil }
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        return renderIconPng(icon, sizePx: sizePx)
+    }
+
+    private func findAxWindow(for win: MacWindowInfo) -> AXUIElement? {
+        guard AXIsProcessTrusted() else { return nil }
         let axApp = AXUIElementCreateApplication(win.pid)
         var winListRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winListRef) == .success,
               let axWins = winListRef as? [AXUIElement] else {
-            return (true, win.width, win.height, false, false, "")
+            return nil
         }
-        let targetW = max(320, min(3840, width))
-        let targetH = max(240, min(2160, height))
         var bestWin: AXUIElement?
         var bestScore = Double.greatestFiniteMagnitude
         for w in axWins {
@@ -784,9 +1023,64 @@ final class DisplayManager: @unchecked Sendable {
                 bestWin = w
             }
         }
-        guard let axWin = bestWin else {
+        return bestWin
+    }
+
+    func closeWindow(id: String) -> Bool {
+        guard AXIsProcessTrusted(),
+              let win = resolveWindow(id: id),
+              let axWin = findAxWindow(for: win) else {
+            return false
+        }
+        var btnRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axWin, kAXCloseButtonAttribute as CFString, &btnRef) == .success,
+              let btn = btnRef,
+              CFGetTypeID(btn) == AXUIElementGetTypeID() else {
+            return false
+        }
+        return AXUIElementPerformAction(btn as! AXUIElement, kAXPressAction as CFString) == .success
+    }
+
+    func activateAndRaiseWindow(windowID: CGWindowID) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
+              let first = list.first,
+              let pid = first[kCGWindowOwnerPID as String] as? Int32,
+              pid > 0 else {
+            return false
+        }
+        let appOk = NSRunningApplication(processIdentifier: pid)?.activate() ?? false
+        if AXIsProcessTrusted(),
+           let win = resolveWindow(id: "win_\(windowID)"),
+           let axWin = findAxWindow(for: win) {
+            _ = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+            return true
+        }
+        return appOk
+    }
+
+    func activateAndRaiseWindowThrottled(windowID: CGWindowID) {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        if windowID == lastActivateWindowId && (nowNs &- lastActivateNs) < 150_000_000 {
+            lock.unlock()
+            return
+        }
+        lastActivateWindowId = windowID
+        lastActivateNs = nowNs
+        lock.unlock()
+        _ = activateAndRaiseWindow(windowID: windowID)
+    }
+
+    func resizeWindow(id: String, width: Int, height: Int) -> (ok: Bool, appliedW: Int, appliedH: Int, changed: Bool, resizable: Bool, error: String) {
+        guard let win = resolveWindow(id: id) else {
+            return (false, 0, 0, false, false, "window_not_found")
+        }
+        guard AXIsProcessTrusted(), let axWin = findAxWindow(for: win) else {
             return (true, win.width, win.height, false, false, "")
         }
+        let targetW = max(320, min(3840, width))
+        let targetH = max(240, min(2160, height))
         var settable: DarwinBoolean = false
         let isResizable = AXUIElementIsAttributeSettable(axWin, kAXSizeAttribute as CFString, &settable) == .success && settable.boolValue
         if !isResizable {

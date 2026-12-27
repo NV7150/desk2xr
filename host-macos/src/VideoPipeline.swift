@@ -46,6 +46,8 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
     private let displayID: CGDirectDisplayID
     private let windowID: CGWindowID?
+    private let targetWindowPid: Int32
+    private let onWindowClosed: (() -> Void)?
     private let targetFps: Int
     private let targetBitrate: Int
     private let useHevc: Bool
@@ -75,6 +77,10 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var displayListenerId: UUID?
     private var lastObservedLogicalSize: CGSize = .zero
     private var lastObservedTargetSize: CGSize = .zero
+    private var lastObservedWindowBounds: CGRect = .zero
+    private var activePopupWindowIDs: Set<CGWindowID> = []
+    private var popupEmptySinceNs: UInt64 = 0
+    private var windowMissingStreak: Int = 0
     private var reconfigInFlight: Bool = false
     private var reconfigPending: Bool = false
     private var currentBitrate: Int
@@ -87,16 +93,20 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
     init(
         displayID: CGDirectDisplayID,
         windowID: CGWindowID? = nil,
+        windowPid: Int32 = 0,
         fps: Int,
         bitrate: Int,
         useHevc: Bool,
         use10Bit: Bool = false,
         maxEdge: Int,
         onFrame: @escaping (EncodedVideoFrame) -> Void,
-        onError: @escaping (String) -> Void
+        onError: @escaping (String) -> Void,
+        onWindowClosed: (() -> Void)? = nil
     ) {
         self.displayID = displayID
         self.windowID = windowID
+        self.targetWindowPid = windowPid
+        self.onWindowClosed = onWindowClosed
         self.targetFps = max(15, min(120, fps))
         self.targetBitrate = max(2_000_000, min(120_000_000, bitrate))
         self.currentBitrate = self.targetBitrate
@@ -106,6 +116,46 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
         self.onFrame = onFrame
         self.onError = onError
         super.init()
+    }
+
+    static func computeWindowCaptureDimensions(frame: CGRect, backingScale: CGFloat, maxEdge: Int) -> (width: Int, height: Int) {
+        let scale = max(1.0, backingScale)
+        var w = max(128, Int((frame.width * scale).rounded()))
+        var h = max(128, Int((frame.height * scale).rounded()))
+        if maxEdge >= 512 && max(w, h) > maxEdge {
+            let s = Double(maxEdge) / Double(max(w, h))
+            w = Int((Double(w) * s).rounded())
+            h = Int((Double(h) * s).rounded())
+        }
+        w = max(64, w & ~1)
+        h = max(64, h & ~1)
+        return (w, h)
+    }
+
+    static func computeDisplayLocalSourceRect(windowFrame: CGRect, displayBounds: CGRect) -> CGRect {
+        let clamped = windowFrame.intersection(displayBounds)
+        guard !clamped.isNull && clamped.width >= 2 && clamped.height >= 2 else {
+            return CGRect(x: 0, y: 0, width: max(2, displayBounds.width), height: max(2, displayBounds.height))
+        }
+        return CGRect(
+            x: clamped.origin.x - displayBounds.origin.x,
+            y: clamped.origin.y - displayBounds.origin.y,
+            width: clamped.size.width,
+            height: clamped.size.height
+        )
+    }
+
+    private func backingScale(for frame: CGRect) -> CGFloat {
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        for scr in NSScreen.screens {
+            if let num = scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                let did = CGDirectDisplayID(num.uint32Value)
+                if CGDisplayBounds(did).contains(center) {
+                    return max(1.0, scr.backingScaleFactor)
+                }
+            }
+        }
+        return max(1.0, NSScreen.main?.backingScaleFactor ?? 1.0)
     }
 
     private func computeDisplayCaptureDimensions(scDisplay: SCDisplay) -> (width: Int, height: Int, sourceRect: CGRect, rawTarget: CGSize) {
@@ -167,16 +217,16 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
             guard let scWin = content.windows.first(where: { $0.windowID == wid }) else {
                 throw NSError(domain: "Desk2XR", code: 1, userInfo: [NSLocalizedDescriptionKey: "Window not found"])
             }
-            let scale = Int(NSScreen.main?.backingScaleFactor ?? 1.0)
-            w = max(128, Int(scWin.frame.width.rounded()) * max(1, scale))
-            h = max(128, Int(scWin.frame.height.rounded()) * max(1, scale))
-            if maxEdge >= 512 && max(w, h) > maxEdge {
-                let s = Double(maxEdge) / Double(max(w, h))
-                w = Int((Double(w) * s).rounded())
-                h = Int((Double(h) * s).rounded())
+            let dims = Self.computeWindowCaptureDimensions(
+                frame: scWin.frame,
+                backingScale: backingScale(for: scWin.frame),
+                maxEdge: maxEdge
+            )
+            w = dims.width
+            h = dims.height
+            withStateLock {
+                lastObservedWindowBounds = scWin.frame
             }
-            w = max(64, w & ~1)
-            h = max(64, h & ~1)
             filter = SCContentFilter(desktopIndependentWindow: scWin)
         } else {
             guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
@@ -216,8 +266,9 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
             }
         }
 
+        let timerInterval = (windowID != nil) ? 0.12 : 0.25
         let timer = DispatchSource.makeTimerSource(queue: videoQueue)
-        timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
+        timer.schedule(deadline: .now() + timerInterval, repeating: timerInterval)
         timer.setEventHandler { [weak self] in
             self?.checkDisplayGeometryAndKeepalive()
         }
@@ -243,6 +294,140 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
         Task { [weak self] in
             await self?.runDisplayReconfigureLoop()
+        }
+    }
+
+    private func scheduleWindowReconfigure() {
+        stateLock.lock()
+        if isStopped {
+            stateLock.unlock()
+            return
+        }
+        if reconfigInFlight {
+            reconfigPending = true
+            stateLock.unlock()
+            return
+        }
+        reconfigInFlight = true
+        reconfigPending = false
+        stateLock.unlock()
+
+        Task { [weak self] in
+            await self?.runWindowReconfigureLoop()
+        }
+    }
+
+    private func runWindowReconfigureLoop() async {
+        while true {
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            await performSingleWindowReconfigure()
+            let shouldContinue = withStateLock { () -> Bool in
+                if reconfigPending && !isStopped {
+                    reconfigPending = false
+                    return true
+                }
+                reconfigInFlight = false
+                return false
+            }
+            if !shouldContinue {
+                return
+            }
+        }
+    }
+
+    private func performSingleWindowReconfigure() async {
+        guard let wid = windowID else { return }
+        let snap = withStateLock { () -> (stopped: Bool, stream: SCStream?, prevW: Int, prevH: Int, popups: Set<CGWindowID>) in
+            if isStopped {
+                return (true, nil, 0, 0, [])
+            }
+            return (false, scStream, encWidth, encHeight, activePopupWindowIDs)
+        }
+        if snap.stopped { return }
+        guard let stream = snap.stream else { return }
+
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let scWin = content.windows.first(where: { $0.windowID == wid }) else { return }
+            let dims = Self.computeWindowCaptureDimensions(
+                frame: scWin.frame,
+                backingScale: backingScale(for: scWin.frame),
+                maxEdge: maxEdge
+            )
+            let newW = dims.width
+            let newH = dims.height
+
+            let newFilter: SCContentFilter
+            let srcRect: CGRect?
+            if !snap.popups.isEmpty {
+                let winCenter = CGPoint(x: scWin.frame.midX, y: scWin.frame.midY)
+                let targetDisplay = content.displays.first(where: {
+                    CGDisplayBounds($0.displayID).contains(winCenter)
+                }) ?? content.displays.first
+                let popupWins = content.windows.filter { snap.popups.contains($0.windowID) }
+                if let scDisplay = targetDisplay, !popupWins.isEmpty {
+                    newFilter = SCContentFilter(display: scDisplay, including: [scWin] + popupWins)
+                    srcRect = Self.computeDisplayLocalSourceRect(
+                        windowFrame: scWin.frame,
+                        displayBounds: CGDisplayBounds(scDisplay.displayID)
+                    )
+                } else {
+                    newFilter = SCContentFilter(desktopIndependentWindow: scWin)
+                    srcRect = nil
+                }
+            } else {
+                newFilter = SCContentFilter(desktopIndependentWindow: scWin)
+                srcRect = nil
+            }
+
+            if newW != snap.prevW || newH != snap.prevH {
+                let oldSession = withStateLock { () -> VTCompressionSession? in
+                    let old = vtSession
+                    vtSession = nil
+                    lastPixelBuffer = nil
+                    encWidth = newW
+                    encHeight = newH
+                    needKeyframe = true
+                    return old
+                }
+                if let old = oldSession {
+                    VTCompressionSessionInvalidate(old)
+                }
+                try createEncoder(width: newW, height: newH)
+            } else {
+                withStateLock {
+                    lastPixelBuffer = nil
+                    needKeyframe = true
+                }
+            }
+
+            let newCfg = makeStreamConfiguration(width: newW, height: newH, sourceRect: srcRect)
+            do {
+                try await stream.updateContentFilter(newFilter)
+                try await stream.updateConfiguration(newCfg)
+            } catch {
+                try? await stream.stopCapture()
+                let replacement = SCStream(filter: newFilter, configuration: newCfg, delegate: self)
+                try replacement.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+                try await replacement.startCapture()
+                let wasStopped = withStateLock { () -> Bool in
+                    if !isStopped {
+                        scStream = replacement
+                        return false
+                    }
+                    return true
+                }
+                if wasStopped {
+                    try? await replacement.stopCapture()
+                }
+            }
+
+            withStateLock {
+                lastObservedWindowBounds = scWin.frame
+                needKeyframe = true
+            }
+        } catch {
+            HostLogger.shared.warn("[video] Window reconfigure failed: \(error.localizedDescription)")
         }
     }
 
@@ -428,7 +613,61 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     private func checkDisplayGeometryAndKeepalive() {
-        _ = evaluateBackgroundThrottle(nowNs: DispatchTime.now().uptimeNanoseconds)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        _ = evaluateBackgroundThrottle(nowNs: nowNs)
+        if let wid = windowID {
+            guard let curBounds = DisplayManager.shared.windowBounds(windowID: wid) else {
+                let shouldClose = withStateLock { () -> Bool in
+                    if isStopped { return false }
+                    windowMissingStreak += 1
+                    return windowMissingStreak >= 3
+                }
+                if shouldClose {
+                    if let cb = onWindowClosed {
+                        cb()
+                    } else {
+                        onError("Target window closed")
+                    }
+                }
+                return
+            }
+            let popups = (targetWindowPid > 0)
+                ? Set(DisplayManager.shared.collectPopupWindowIDs(targetWindowID: wid, targetPid: targetWindowPid, targetBounds: curBounds))
+                : Set<CGWindowID>()
+            let needReconf = withStateLock { () -> Bool in
+                windowMissingStreak = 0
+                if isStopped || reconfigInFlight { return false }
+                let sizeChanged = abs(curBounds.width - lastObservedWindowBounds.width) >= 2.0 ||
+                                  abs(curBounds.height - lastObservedWindowBounds.height) >= 2.0
+                let posChangedWhilePopup = !activePopupWindowIDs.isEmpty && (
+                    abs(curBounds.origin.x - lastObservedWindowBounds.origin.x) >= 2.0 ||
+                    abs(curBounds.origin.y - lastObservedWindowBounds.origin.y) >= 2.0
+                )
+                var popupChanged = false
+                if !popups.isEmpty {
+                    popupEmptySinceNs = 0
+                    if popups != activePopupWindowIDs {
+                        activePopupWindowIDs = popups
+                        popupChanged = true
+                    }
+                } else if !activePopupWindowIDs.isEmpty {
+                    if popupEmptySinceNs == 0 {
+                        popupEmptySinceNs = nowNs
+                    } else if (nowNs &- popupEmptySinceNs) >= 200_000_000 {
+                        activePopupWindowIDs = []
+                        popupEmptySinceNs = 0
+                        popupChanged = true
+                    }
+                }
+                return sizeChanged || posChangedWhilePopup || popupChanged
+            }
+            if needReconf {
+                scheduleWindowReconfigure()
+                return
+            }
+            encodeStaticKeepaliveIfIdle()
+            return
+        }
         if windowID == nil {
             let b = CGDisplayBounds(displayID)
             let vt = DisplayManager.shared.virtualTargetResolution(displayID: displayID)
