@@ -4483,8 +4483,17 @@ object FullSpaceSessionController {
 
         val (boundW, boundH) = clampPanelPixels(spec.srcWidth, spec.srcHeight)
         val initPanelSize = resolveInitialPanelSizeMeters(session, spec, boundW, boundH)
-        val panelWm = initPanelSize.width.coerceIn(MIN_PANEL_M_W, MAX_PANEL_M_W)
-        val panelHm = initPanelSize.height.coerceIn(MIN_PANEL_M_H, MAX_PANEL_M_H)
+        val alignedInit = FullSpaceGeometry.clampPanelMetersPreservingAspect(
+            initPanelSize.width,
+            initPanelSize.height,
+            boundW.toFloat() / boundH.toFloat().coerceAtLeast(1f),
+            MIN_PANEL_M_W,
+            MAX_PANEL_M_W,
+            MIN_PANEL_M_H,
+            MAX_PANEL_M_H,
+        )
+        val panelWm = alignedInit.width
+        val panelHm = alignedInit.height
 
         val (initialPose, initialScale) = if (deferLayout) {
             (workspaceAnchorPose ?: resolveBestAnchor(session)) to workspaceScale
@@ -4570,18 +4579,52 @@ object FullSpaceSessionController {
                         }
                         ResizeEvent.ResizeState.END -> {
                             setManipulationToken("resize:${spec.uriStr}", false)
+                            var finalW = nw
+                            var finalH = nh
                             try {
-                                panelEntity.size = FloatSize2d(nw, nh)
                                 val aspectLockedNow = ((spec.type == "window" || spec.type == "shell") && !spec.isResizable) ||
                                     MonitorControlPrefs.isAspectLocked(act, spec.type, spec.id, spec.hostKey)
                                 if (!aspectLockedNow) {
-                                    val newPxW = (nw * PIXELS_PER_METER).roundToInt().coerceIn(MIN_PIXEL_DIM, MAX_PIXEL_W)
-                                    val newPxH = (nh * PIXELS_PER_METER).roundToInt().coerceIn(MIN_PIXEL_DIM, MAX_PIXEL_H)
+                                    val (newPxW, newPxH) = clampPanelPixels(
+                                        (nw * PIXELS_PER_METER).roundToInt(),
+                                        (nh * PIXELS_PER_METER).roundToInt(),
+                                    )
+                                    val alignedSize = FullSpaceGeometry.clampPanelMetersPreservingAspect(
+                                        nw,
+                                        nh,
+                                        newPxW.toFloat() / newPxH.toFloat().coerceAtLeast(1f),
+                                        MIN_PANEL_M_W,
+                                        MAX_PANEL_M_W,
+                                        MIN_PANEL_M_H,
+                                        MAX_PANEL_M_H,
+                                    )
+                                    finalW = alignedSize.width
+                                    finalH = alignedSize.height
                                     panelEntity.sizeInPixels = IntSize2d(newPxW, newPxH)
+                                    panelEntity.size = alignedSize
+                                    savedHomeBoundsByUri[spec.uriStr] = newPxW to newPxH
+                                } else {
+                                    val curPx = try { panelEntity.sizeInPixels } catch (_: Throwable) { null }
+                                    if (curPx != null && curPx.width > 0 && curPx.height > 0) {
+                                        val alignedSize = FullSpaceGeometry.clampPanelMetersPreservingAspect(
+                                            nw,
+                                            nh,
+                                            curPx.width.toFloat() / curPx.height.toFloat().coerceAtLeast(1f),
+                                            MIN_PANEL_M_W,
+                                            MAX_PANEL_M_W,
+                                            MIN_PANEL_M_H,
+                                            MAX_PANEL_M_H,
+                                        )
+                                        finalW = alignedSize.width
+                                        finalH = alignedSize.height
+                                        panelEntity.size = alignedSize
+                                    } else {
+                                        panelEntity.size = FloatSize2d(nw, nh)
+                                    }
+                                    savedHomeBoundsByUri[spec.uriStr] =
+                                        (finalW * PIXELS_PER_METER).roundToInt().coerceIn(MIN_PIXEL_DIM, MAX_PIXEL_W) to
+                                            (finalH * PIXELS_PER_METER).roundToInt().coerceIn(MIN_PIXEL_DIM, MAX_PIXEL_H)
                                 }
-                                savedHomeBoundsByUri[spec.uriStr] =
-                                    (nw * PIXELS_PER_METER).roundToInt().coerceIn(MIN_PIXEL_DIM, MAX_PIXEL_W) to
-                                        (nh * PIXELS_PER_METER).roundToInt().coerceIn(MIN_PIXEL_DIM, MAX_PIXEL_H)
                                 recordUserMovedPose(
                                     spec.uriStr,
                                     panelEntity.getPose(Space.ACTIVITY),
@@ -4589,9 +4632,9 @@ object FullSpaceSessionController {
                                 )
                             } catch (_: Throwable) {
                             }
-                            syncReformBounds(movable, resizableRef, nw, nh)
+                            syncReformBounds(movable, resizableRef, finalW, finalH)
                             syncPanelCornerRadius(panelEntity, density)
-                            chromeRef?.updateForParentSize(nw, nh)
+                            chromeRef?.updateForParentSize(finalW, finalH)
                             panels[spec.uriStr]?.let { e ->
                                 if (imeAnchorTargetUri == spec.uriStr) {
                                     updateImeAnchorPoseFor(e)
@@ -4745,34 +4788,44 @@ object FullSpaceSessionController {
                 entry.resizable.isFixedAspectRatioEnabled = locked
                 if (snapSize && rawW > 0 && rawH > 0) {
                     val (bw, bh) = clampPanelPixels(rawW, rawH)
+                    val newRatio = bw.toFloat() / bh.toFloat().coerceAtLeast(1f)
                     val curSize = entry.entity.size
-                    val newW: Float
-                    val newH: Float
+                    val rawNewW: Float
+                    val rawNewH: Float
                     if (resetToNative1To1) {
                         val ppm = session?.let { resolveRuntimePixelsPerMeter(it) } ?: PIXELS_PER_METER
-                        newW = (bw / ppm).coerceIn(MIN_PANEL_M_W, MAX_PANEL_M_W)
-                        newH = (bh / ppm).coerceIn(MIN_PANEL_M_H, MAX_PANEL_M_H)
+                        rawNewW = bw / ppm
+                        rawNewH = bh / ppm
                     } else if (prevRawW > 0 && prevRawH > 0) {
                         val ppm = session?.let { resolveRuntimePixelsPerMeter(it) } ?: PIXELS_PER_METER
                         val (prevBw, _) = clampPanelPixels(prevRawW, prevRawH)
                         val curZoom = (curSize.width / (prevBw / ppm).coerceAtLeast(0.05f)).coerceIn(0.45f, 2.5f)
-                        newW = ((bw / ppm) * curZoom).coerceIn(MIN_PANEL_M_W, MAX_PANEL_M_W)
-                        newH = ((bh / ppm) * curZoom).coerceIn(MIN_PANEL_M_H, MAX_PANEL_M_H)
+                        rawNewW = (bw / ppm) * curZoom
+                        rawNewH = (bh / ppm) * curZoom
                     } else {
                         val curRatio = curSize.width / curSize.height.coerceAtLeast(0.05f)
-                        val newRatio = bw.toFloat() / bh.toFloat().coerceAtLeast(1f)
-                        val recentlyRestored = (SystemClock.uptimeMillis() - entry.presetRestoredSizeAtUptimeMs) < 5000L
-                        if (abs(curRatio - newRatio) / newRatio <= 0.04f || recentlyRestored && abs(curRatio - newRatio) / newRatio <= 0.08f) {
-                            newW = curSize.width
-                            newH = curSize.height
+                        if (abs(curRatio - newRatio) / newRatio <= 0.005f) {
+                            rawNewW = curSize.width
+                            rawNewH = curSize.height
                         } else {
                             val area = (curSize.width * curSize.height).coerceIn(0.10f, 3.2f)
-                            newH = sqrt(area / newRatio).coerceIn(MIN_PANEL_M_H, MAX_PANEL_M_H)
-                            newW = (newH * newRatio).coerceIn(MIN_PANEL_M_W, MAX_PANEL_M_W)
+                            rawNewH = sqrt(area / newRatio)
+                            rawNewW = rawNewH * newRatio
                         }
                     }
+                    val aligned = FullSpaceGeometry.clampPanelMetersPreservingAspect(
+                        rawNewW,
+                        rawNewH,
+                        newRatio,
+                        MIN_PANEL_M_W,
+                        MAX_PANEL_M_W,
+                        MIN_PANEL_M_H,
+                        MAX_PANEL_M_H,
+                    )
+                    val newW = aligned.width
+                    val newH = aligned.height
                     entry.entity.sizeInPixels = IntSize2d(bw, bh)
-                    entry.entity.size = FloatSize2d(newW, newH)
+                    entry.entity.size = aligned
                     syncReformBounds(entry.movable, entry.resizable, newW, newH)
                     syncPanelCornerRadius(entry.entity, density)
                     entry.chrome.updateForParentSize(newW, newH)

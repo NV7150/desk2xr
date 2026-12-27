@@ -1565,12 +1565,34 @@ internal fun StreamPanelSession.onCodecConfigured(w: Int, h: Int) {
             if (isRecentXrWinResize) {
                 val curNw = rootFrame.width
                 val curNh = rootFrame.height
-                if (curNw >= 320 && curNh >= 240 && !aspectAdaptInFlight.get() && (nowMs - lastXrInitiatedWindowResizeMs) > 350L) {
-                    val curVidH = (curNh - deckBarHeightForWidth(curNw)).coerceAtLeast(160)
-                    val curRatio = curNw.toDouble() / curVidH.toDouble()
-                    val codecRatio = w.toDouble() / h.toDouble()
-                    if (abs(ln(curRatio / codecRatio)) > 0.04) {
-                        mainHandler.postDelayed(aspectAdaptRunnable, 120L)
+                if (curNw >= 320 && curNh >= 240) {
+                    val userDraggedFurther = lastUserDragW > 0 && lastUserDragH > 0 &&
+                        (abs(curNw - lastUserDragW) >= 24 || abs(curNh - lastUserDragH) >= 24)
+                    if (userDraggedFurther) {
+                        if (!aspectAdaptInFlight.get()) {
+                            mainHandler.postDelayed(aspectAdaptRunnable, 120L)
+                        }
+                    } else {
+                        val curVidH = (curNh - deckBarHeightForWidth(curNw)).coerceAtLeast(160)
+                        val curRatio = curNw.toDouble() / curVidH.toDouble()
+                        val codecRatio = w.toDouble() / h.toDouble()
+                        if (abs(ln(curRatio / codecRatio)) > 0.015) {
+                            suppressAspectAdaptUntilMs = maxOf(suppressAspectAdaptUntilMs, nowMs + 1600L)
+                            if (isEmbeddedInFullSpacePanel) {
+                                FullSpaceSessionController.onEmbeddedStreamSizeOrAspectChanged(
+                                    streamUriStr, w, h, aspectRatioLocked, snapSize = true
+                                )
+                            } else {
+                                applyXrPreferredAspectRatio(w, h, aspectRatioLocked, snapNowIfUnlocked = true, snapHsmSize = true)
+                            }
+                        } else if (isEmbeddedInFullSpacePanel) {
+                            val targetPxW = FullSpaceGeometry.clampPanelPixels(w, h).first
+                            if (abs(curNw - targetPxW) > 16) {
+                                FullSpaceSessionController.onEmbeddedStreamSizeOrAspectChanged(
+                                    streamUriStr, w, h, aspectRatioLocked, snapSize = true
+                                )
+                            }
+                        }
                     }
                 }
                 return@post
@@ -1588,18 +1610,21 @@ internal fun StreamPanelSession.onCodecConfigured(w: Int, h: Int) {
             } else {
                 w to h
             }
+            val doSnapHsm = (hadPrevSize || isEphemeralFlyoutStream) && !wasUserAreaDrag
             applyXrPreferredAspectRatio(
                 w,
                 h,
                 aspectRatioLocked,
                 snapNowIfUnlocked = true,
-                snapHsmSize = ((hadPrevSize || isEphemeralFlyoutStream) && !wasUserAreaDrag),
+                snapHsmSize = doSnapHsm,
             ) {
-                if (reqW > 3408 && aspectRatioLocked && !stopFlag.get() && !isFinishing && !isDestroyed) {
+                if (!doSnapHsm || (reqW > 3408 && aspectRatioLocked && !stopFlag.get() && !isFinishing && !isDestroyed)) {
                     requestXrSpatialPixelSize(reqW, reqH)
                 }
             }
-            requestXrSpatialPixelSize(reqW, reqH)
+            if (!doSnapHsm) {
+                requestXrSpatialPixelSize(reqW, reqH)
+            }
         }
     }
 }

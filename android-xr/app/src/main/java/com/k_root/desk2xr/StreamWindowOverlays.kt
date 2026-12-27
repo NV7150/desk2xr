@@ -216,9 +216,24 @@ internal class MultiPcBorderDrawable(
             val outB = bounds.bottom.toFloat()
             outerRect.set(outL, outT, outR, outB)
 
+            val rimL = (outL + pad).coerceAtMost(outR)
+            val rimT = (outT + pad).coerceAtMost(outB)
+            val rimR = (outR - pad).coerceAtLeast(rimL)
+            val rimB = (outB - pad).coerceAtLeast(rimT)
+            val rimInnerRect = RectF(rimL, rimT, rimR, rimB)
+            val rimInnerR = (outerR - pad).coerceAtLeast(16f * density)
+
+            val hasLetterboxGap = inL > rimL + 1f || inT > rimT + 1f || inR < rimR - 1f || inB < rimB - 1f
+            if (hasLetterboxGap) {
+                ringPath.reset()
+                ringPath.addRoundRect(rimInnerRect, rimInnerR, rimInnerR, Path.Direction.CW)
+                ringPath.addRoundRect(innerRect, innerR, innerR, Path.Direction.CW)
+                canvas.drawPath(ringPath, bezelFillPaint)
+            }
+
             ringPath.reset()
             ringPath.addRoundRect(outerRect, outerR, outerR, Path.Direction.CW)
-            ringPath.addRoundRect(innerRect, innerR, innerR, Path.Direction.CW)
+            ringPath.addRoundRect(rimInnerRect, rimInnerR, rimInnerR, Path.Direction.CW)
             canvas.drawPath(ringPath, if (isColored) borderPaint else bezelFillPaint)
 
             keyRect.set(inL + 0.5f, inT + 0.5f, inR - 0.5f, inB - 0.5f)

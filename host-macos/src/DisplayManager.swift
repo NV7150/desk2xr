@@ -468,14 +468,20 @@ final class DisplayManager: @unchecked Sendable {
         }.joined(separator: ",")
         let wins = enumerateWindows()
         let fgId = foregroundWindowId(windows: wins)
-        let winItems = wins.map { w in
-            "{" +
-            "\"id\":\"\(jsonEscape(w.id))\"," +
-            "\"title\":\"\(jsonEscape(w.title))\"," +
-            "\"process\":\"\(jsonEscape(w.processName))\"," +
-            "\"x\":\(w.x),\"y\":\(w.y),\"width\":\(w.width),\"height\":\(w.height)," +
-            "\"minimized\":false,\"resizable\":true" +
-            "}"
+        let winItems = wins.map { w -> String in
+            let wRect = CGRect(x: w.x, y: w.y, width: w.width, height: w.height)
+            let pxDims = VideoStreamPipeline.computeWindowCaptureDimensions(
+                frame: wRect,
+                backingScale: windowCaptureScale(for: wRect),
+                maxEdge: 0
+            )
+            return "{" +
+                "\"id\":\"\(jsonEscape(w.id))\"," +
+                "\"title\":\"\(jsonEscape(w.title))\"," +
+                "\"process\":\"\(jsonEscape(w.processName))\"," +
+                "\"x\":\(w.x),\"y\":\(w.y),\"width\":\(pxDims.width),\"height\":\(pxDims.height)," +
+                "\"minimized\":false,\"resizable\":true" +
+                "}"
         }.joined(separator: ",")
 
         var winIdsByBundleId: [String: [String]] = [:]
@@ -1081,29 +1087,160 @@ final class DisplayManager: @unchecked Sendable {
         _ = activateAndRaiseWindow(windowID: windowID)
     }
 
+    func windowCaptureScale(for frame: CGRect) -> CGFloat {
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        for scr in NSScreen.screens {
+            if let num = scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                let did = CGDirectDisplayID(num.uint32Value)
+                if CGDisplayBounds(did).contains(center) {
+                    return max(1.0, scr.backingScaleFactor)
+                }
+            }
+        }
+        return max(1.0, NSScreen.main?.backingScaleFactor ?? 1.0)
+    }
+
+    static func computeProportionalWindowTarget(
+        reqW: Int,
+        reqH: Int,
+        minW: Int,
+        minH: Int,
+        maxW: Int,
+        maxH: Int
+    ) -> (width: Int, height: Int) {
+        let safeMinW = max(120, min(minW, maxW))
+        let safeMinH = max(90, min(minH, maxH))
+        let safeMaxW = max(safeMinW, maxW)
+        let safeMaxH = max(safeMinH, maxH)
+        var w = Double(max(120, reqW))
+        var h = Double(max(90, reqH))
+        if w > Double(safeMaxW) || h > Double(safeMaxH) {
+            let down = min(Double(safeMaxW) / w, Double(safeMaxH) / h)
+            w *= down
+            h *= down
+        }
+        if w < Double(safeMinW) || h < Double(safeMinH) {
+            let up = max(Double(safeMinW) / w, Double(safeMinH) / h)
+            if w * up <= Double(safeMaxW) && h * up <= Double(safeMaxH) {
+                w *= up
+                h *= up
+            }
+        }
+        let outW = max(safeMinW, min(safeMaxW, Int(w.rounded())))
+        let outH = max(safeMinH, min(safeMaxH, Int(h.rounded())))
+        return (outW, outH)
+    }
+
     func resizeWindow(id: String, width: Int, height: Int) -> (ok: Bool, appliedW: Int, appliedH: Int, changed: Bool, resizable: Bool, error: String) {
         guard let win = resolveWindow(id: id) else {
             return (false, 0, 0, false, false, "window_not_found")
         }
+        let curBounds = windowBounds(windowID: win.windowID) ?? CGRect(x: win.x, y: win.y, width: win.width, height: win.height)
+        let curScale = windowCaptureScale(for: curBounds)
+        let curPxDims = VideoStreamPipeline.computeWindowCaptureDimensions(frame: curBounds, backingScale: curScale, maxEdge: 0)
         guard AXIsProcessTrusted(), let axWin = findAxWindow(for: win) else {
-            return (true, win.width, win.height, false, false, "")
+            return (true, curPxDims.width, curPxDims.height, false, false, "")
         }
-        let targetW = max(320, min(3840, width))
-        let targetH = max(240, min(2160, height))
         var settable: DarwinBoolean = false
         let isResizable = AXUIElementIsAttributeSettable(axWin, kAXSizeAttribute as CFString, &settable) == .success && settable.boolValue
         if !isResizable {
-            return (true, win.width, win.height, false, false, "")
+            return (true, curPxDims.width, curPxDims.height, false, false, "")
         }
-        var newSize = CGSize(width: targetW, height: targetH)
+
+        let center = CGPoint(x: curBounds.midX, y: curBounds.midY)
+        let mons = enumerateMonitors()
+        let targetMon = mons.first(where: { CGDisplayBounds($0.displayID).contains(center) }) ?? mons.first(where: { $0.isPrimary }) ?? mons.first
+        let workX: Double
+        let workY: Double
+        let workW: Int
+        let workH: Int
+        if let m = targetMon {
+            let db = CGDisplayBounds(m.displayID)
+            let topPad = m.isPrimary ? 28.0 : 0.0
+            workX = db.origin.x
+            workY = db.origin.y + topPad
+            workW = max(320, Int(db.width.rounded()))
+            workH = max(240, Int((db.height - topPad).rounded()))
+        } else {
+            workX = 0
+            workY = 28
+            workW = 1920
+            workH = 1052
+        }
+
+        let reqPtW = max(160, Int((Double(width) / Double(curScale)).rounded()))
+        let reqPtH = max(120, Int((Double(height) / Double(curScale)).rounded()))
+        let (targetPtW, targetPtH) = Self.computeProportionalWindowTarget(
+            reqW: reqPtW,
+            reqH: reqPtH,
+            minW: min(320, workW),
+            minH: min(240, workH),
+            maxW: workW,
+            maxH: workH
+        )
+
+        var pos = CGPoint(x: curBounds.origin.x, y: curBounds.origin.y)
+        var posRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axWin, kAXPositionAttribute as CFString, &posRef) == .success,
+           let pVal = posRef, CFGetTypeID(pVal) == AXValueGetTypeID() {
+            AXValueGetValue(pVal as! AXValue, .cgPoint, &pos)
+        }
+        var newX = Double(pos.x)
+        var newY = Double(pos.y)
+        if newX + Double(targetPtW) > workX + Double(workW) {
+            newX = max(workX, workX + Double(workW) - Double(targetPtW))
+        }
+        if newY + Double(targetPtH) > workY + Double(workH) {
+            newY = max(workY, workY + Double(workH) - Double(targetPtH))
+        }
+        if newX < workX { newX = workX }
+        if newY < workY { newY = workY }
+        if abs(newX - Double(pos.x)) >= 1.0 || abs(newY - Double(pos.y)) >= 1.0 {
+            var newPos = CGPoint(x: newX.rounded(), y: newY.rounded())
+            if let pv = AXValueCreate(.cgPoint, &newPos) {
+                _ = AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, pv)
+            }
+        }
+
+        var newSize = CGSize(width: targetPtW, height: targetPtH)
         if let sv = AXValueCreate(.cgSize, &newSize) {
             _ = AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, sv)
         }
-        let after = windowBounds(windowID: win.windowID)
-        let appW = after.map { Int($0.size.width.rounded()) } ?? win.width
-        let appH = after.map { Int($0.size.height.rounded()) } ?? win.height
-        let changed = (appW != win.width || appH != win.height)
-        return (true, appW, appH, changed, true, "")
+
+        let beforeW = Int(curBounds.width.rounded())
+        let beforeH = Int(curBounds.height.rounded())
+        var after = curBounds
+        var prevAw = beforeW
+        var prevAh = beforeH
+        var stableCount = 0
+        for _ in 0..<8 {
+            usleep(20_000)
+            if let cur = windowBounds(windowID: win.windowID) {
+                after = cur
+                let aw = Int(cur.width.rounded())
+                let ah = Int(cur.height.rounded())
+                if abs(aw - targetPtW) <= 4 && abs(ah - targetPtH) <= 4 {
+                    break
+                }
+                if aw != beforeW || ah != beforeH {
+                    if aw == prevAw && ah == prevAh {
+                        stableCount += 1
+                        if stableCount >= 1 { break }
+                    } else {
+                        stableCount = 0
+                    }
+                }
+                prevAw = aw
+                prevAh = ah
+            }
+        }
+        let outDims = VideoStreamPipeline.computeWindowCaptureDimensions(
+            frame: after,
+            backingScale: windowCaptureScale(for: after),
+            maxEdge: 0
+        )
+        let changed = (outDims.width != curPxDims.width || outDims.height != curPxDims.height)
+        return (true, outDims.width, outDims.height, changed, true, "")
     }
 
     func fitOverflowingWindows(monitorId: String) -> (ok: Bool, moved: Int, resized: Int, error: String) {

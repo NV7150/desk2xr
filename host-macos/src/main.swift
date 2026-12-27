@@ -333,12 +333,28 @@ func runSelfTest() -> Int32 {
             fputs("FAIL [AppWindowMac]: sourceRect clamp mismatch \(localSr)\n", stderr)
             return 1
         }
+        let prop = DisplayManager.computeProportionalWindowTarget(reqW: 2400, reqH: 1200, minW: 320, minH: 240, maxW: 1600, maxH: 1000)
+        guard prop.width == 1600, prop.height == 800 else {
+            fputs("FAIL [AppWindowMac]: proportional target mismatch \(prop)\n", stderr)
+            return 1
+        }
+        let capDims = VideoStreamPipeline.computeWindowCaptureDimensions(
+            frame: CGRect(x: 0, y: 0, width: 1618, height: 959),
+            backingScale: 2.0,
+            maxEdge: 0
+        )
+        let origRatio = 1618.0 / 959.0
+        let capRatio = Double(capDims.width) / Double(capDims.height)
+        guard max(capDims.width, capDims.height) <= 2560, abs(origRatio - capRatio) / origRatio < 0.01 else {
+            fputs("FAIL [AppWindowMac]: default cap dims mismatch \(capDims)\n", stderr)
+            return 1
+        }
         guard KdvFlag.secureDesktopActive == 0x4000,
               DisplayManager.shared.sourcesJson().contains("\"secure_desktop_active\":") else {
             fputs("FAIL [AppWindowMac]: secure_desktop_active contract mismatch\n", stderr)
             return 1
         }
-        print("PASS [AppWindowMac]: popup selection, Dock plist parser, display-local sourceRect, and secure_desktop_active verified")
+        print("PASS [AppWindowMac]: popup selection, Dock plist parser, display-local sourceRect, proportional resize, and secure_desktop_active verified")
     }
 
     if runE2eTest() != 0 {

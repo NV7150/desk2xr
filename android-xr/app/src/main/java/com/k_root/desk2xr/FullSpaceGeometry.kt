@@ -427,15 +427,57 @@ internal object FullSpaceGeometry {
     }
 
     fun clampPanelPixels(rawW: Int, rawH: Int): Pair<Int, Int> {
-        var w = rawW.coerceAtLeast(FullSpaceSessionController.MIN_PIXEL_DIM)
-        var h = rawH.coerceAtLeast(FullSpaceSessionController.MIN_PIXEL_DIM)
-        val maxW = if (w >= h * 2) FullSpaceSessionController.MAX_PIXEL_W else 3408
-        if (w > maxW || h > FullSpaceSessionController.MAX_PIXEL_H) {
-            val scale = minOf(maxW.toFloat() / w.toFloat(), FullSpaceSessionController.MAX_PIXEL_H.toFloat() / h.toFloat())
-            w = (w * scale).roundToInt().coerceAtLeast(FullSpaceSessionController.MIN_PIXEL_DIM)
-            h = (h * scale).roundToInt().coerceAtLeast(FullSpaceSessionController.MIN_PIXEL_DIM)
+        val minDim = FullSpaceSessionController.MIN_PIXEL_DIM
+        val maxH = FullSpaceSessionController.MAX_PIXEL_H
+        var w = rawW.coerceAtLeast(1).toFloat()
+        var h = rawH.coerceAtLeast(1).toFloat()
+        if (w < minDim || h < minDim) {
+            val up = maxOf(minDim / w, minDim / h)
+            w *= up
+            h *= up
         }
-        return w to h
+        val maxW = if (w >= h * 2f) FullSpaceSessionController.MAX_PIXEL_W else 3408
+        if (w > maxW || h > maxH) {
+            val down = minOf(maxW / w, maxH / h)
+            w *= down
+            h *= down
+        }
+        val outW = w.roundToInt().coerceIn(minDim, maxW)
+        val outH = h.roundToInt().coerceIn(minDim, maxH)
+        return outW to outH
+    }
+
+    fun clampPanelMetersPreservingAspect(
+        targetW: Float,
+        targetH: Float,
+        aspectRatio: Float,
+        minW: Float,
+        maxW: Float,
+        minH: Float,
+        maxH: Float,
+    ): FloatSize2d {
+        val ratio = aspectRatio.coerceIn(0.15f, 8.0f)
+        val area = (targetW.coerceAtLeast(0.05f) * targetH.coerceAtLeast(0.05f))
+            .coerceIn(minW * minH, maxW * maxH)
+        var h = sqrt(area / ratio)
+        var w = h * ratio
+        if (w > maxW) {
+            w = maxW
+            h = w / ratio
+        }
+        if (h > maxH) {
+            h = maxH
+            w = h * ratio
+        }
+        if (w < minW) {
+            w = minW
+            h = (w / ratio).coerceAtMost(maxH)
+        }
+        if (h < minH) {
+            h = minH
+            w = (h * ratio).coerceAtMost(maxW)
+        }
+        return FloatSize2d(w.coerceIn(minW, maxW), h.coerceIn(minH, maxH))
     }
 
     fun quatAngularDistanceDeg(a: Quaternion, b: Quaternion): Float {

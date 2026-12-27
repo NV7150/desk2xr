@@ -122,8 +122,9 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
         let scale = max(1.0, backingScale)
         var w = max(128, Int((frame.width * scale).rounded()))
         var h = max(128, Int((frame.height * scale).rounded()))
-        if maxEdge >= 512 && max(w, h) > maxEdge {
-            let s = Double(maxEdge) / Double(max(w, h))
+        let effMaxEdge = (maxEdge >= 512) ? maxEdge : 2560
+        if max(w, h) > effMaxEdge {
+            let s = Double(effMaxEdge) / Double(max(w, h))
             w = Int((Double(w) * s).rounded())
             h = Int((Double(h) * s).rounded())
         }
@@ -189,9 +190,13 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
         let cfg = SCStreamConfiguration()
         cfg.width = width
         cfg.height = height
+        cfg.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+        cfg.scalesToFit = true
         if let sr = sourceRect, sr.width > 0, sr.height > 0 {
             cfg.sourceRect = sr
             cfg.destinationRect = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
+        } else if #available(macOS 14.0, *) {
+            cfg.ignoreShadowsSingleWindow = true
         }
         if useHevc && withStateLock({ active10Bit }) {
             cfg.pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -426,6 +431,9 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 lastObservedWindowBounds = scWin.frame
                 needKeyframe = true
             }
+            if newW != snap.prevW || newH != snap.prevH {
+                HostLogger.shared.info("[video] Reconfigured window=\(wid) enc=\(newW)x\(newH) pt=\(Int(scWin.frame.width))x\(Int(scWin.frame.height)) popups=\(snap.popups.count)")
+            }
         } catch {
             HostLogger.shared.warn("[video] Window reconfigure failed: \(error.localizedDescription)")
         }
@@ -636,7 +644,7 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 : Set<CGWindowID>()
             let needReconf = withStateLock { () -> Bool in
                 windowMissingStreak = 0
-                if isStopped || reconfigInFlight { return false }
+                if isStopped { return false }
                 let sizeChanged = abs(curBounds.width - lastObservedWindowBounds.width) >= 2.0 ||
                                   abs(curBounds.height - lastObservedWindowBounds.height) >= 2.0
                 let posChangedWhilePopup = !activePopupWindowIDs.isEmpty && (
@@ -659,7 +667,14 @@ final class VideoStreamPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @un
                         popupChanged = true
                     }
                 }
-                return sizeChanged || posChangedWhilePopup || popupChanged
+                let dirty = sizeChanged || posChangedWhilePopup || popupChanged
+                if reconfigInFlight {
+                    if dirty {
+                        reconfigPending = true
+                    }
+                    return false
+                }
+                return dirty
             }
             if needReconf {
                 scheduleWindowReconfigure()

@@ -3188,7 +3188,7 @@ class StreamPanelSession(
                         if (res.appliedWidth > 0 && res.appliedHeight > 0) {
                             val reqRatio = reqWinW.toDouble() / reqWinH.toDouble()
                             val appRatio = res.appliedWidth.toDouble() / res.appliedHeight.toDouble()
-                            if (abs(ln(reqRatio / appRatio)) > 0.035) {
+                            if (abs(ln(reqRatio / appRatio)) > 0.02) {
                                 suppressAspectAdaptUntilMs = SystemClock.uptimeMillis() + 1400L
                                 if (isEmbeddedInFullSpacePanel) {
                                     FullSpaceSessionController.onEmbeddedStreamSizeOrAspectChanged(
