@@ -658,13 +658,14 @@ open class LauncherActivity : AppCompatActivity() {
                 val ip = h?.ip?.takeIf { it.isNotEmpty() } ?: lastConnectedIp
                 val w = lastSources?.windows?.getOrNull(openWinIdx)
                 if (ip.isNotEmpty() && w != null) {
+                    val (winW, winH) = normalizeAppWindowSrcDims(w.width, w.height)
                     openStreamWindow(
                         ip,
                         "window",
                         w.id,
                         w.title,
-                        w.width.coerceAtLeast(360),
-                        w.height.coerceAtLeast(240),
+                        winW,
+                        winH,
                         isResizable = w.resizable,
                     )
                     refreshToggleStates()
@@ -1665,13 +1666,14 @@ open class LauncherActivity : AppCompatActivity() {
             onWindowTap = { w ->
                 val ip = currentHost?.ip ?: lastConnectedIp
                 if (ip.isNotEmpty()) {
+                    val (winW, winH) = normalizeAppWindowSrcDims(w.width, w.height)
                     toggleStreamWindow(
                         ip,
                         "window",
                         w.id,
                         w.title,
-                        w.width.coerceAtLeast(360),
-                        w.height.coerceAtLeast(240),
+                        winW,
+                        winH,
                         isResizable = w.resizable,
                     )
                 }
@@ -4020,6 +4022,9 @@ open class LauncherActivity : AppCompatActivity() {
         }
         refreshToggleStates()
     }
+
+    internal fun normalizeAppWindowSrcDims(rawW: Int, rawH: Int): Pair<Int, Int> =
+        if (rawW > 0 && rawH > 0) rawW to rawH else 1280 to 800
 
     internal fun clampNativeBounds(srcW: Int, srcH: Int): Pair<Int, Int> {
         var w = srcW.coerceAtLeast(480)

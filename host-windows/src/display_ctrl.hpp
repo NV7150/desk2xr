@@ -26,6 +26,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -306,6 +307,221 @@ inline bool compute_staging_corner_pos(const std::vector<RECT>& userMonRects, LO
     return true;
 }
 
+inline uint32_t query_window_dpi_safe(HWND hwnd) {
+    if (!hwnd) return 96u;
+    using FnGetDpiForWindow = UINT(WINAPI*)(HWND);
+    static FnGetDpiForWindow fn = reinterpret_cast<FnGetDpiForWindow>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    if (!fn) return 96u;
+    UINT dpi = fn(hwnd);
+    return (dpi >= 96u && dpi <= 480u) ? static_cast<uint32_t>(dpi) : 96u;
+}
+
+struct ArSwitchWindowSnapshot {
+    HWND hwnd = nullptr;
+    DWORD pid = 0;
+    int beforeVisW = 0;
+    int beforeVisH = 0;
+    uint32_t beforeDpi = 96u;
+};
+
+inline bool compute_collapsed_window_repair_rect(
+    int beforeVisW,
+    int beforeVisH,
+    uint32_t beforeDpi,
+    const RECT& afterVisRc,
+    uint32_t afterDpi,
+    const RECT& workRc,
+    RECT& outRepairedVisRc
+) {
+    const int workW = workRc.right - workRc.left;
+    const int workH = workRc.bottom - workRc.top;
+    const int afterW = afterVisRc.right - afterVisRc.left;
+    const int afterH = afterVisRc.bottom - afterVisRc.top;
+    if (workW < 360 || workH < 320 || beforeVisW <= 0 || beforeVisH <= 0 || afterW <= 0 || afterH <= 0) {
+        return false;
+    }
+
+    const double bDpi = static_cast<double>(std::clamp<uint32_t>(beforeDpi, 96u, 480u));
+    const double aDpi = static_cast<double>(std::clamp<uint32_t>(afterDpi, 96u, 480u));
+    const double dpiRatio = aDpi / bDpi;
+
+    double expW = static_cast<double>(beforeVisW) * dpiRatio;
+    double expH = static_cast<double>(beforeVisH) * dpiRatio;
+    if (expW > static_cast<double>(workW) || expH > static_cast<double>(workH)) {
+        const double down = std::min(static_cast<double>(workW) / expW, static_cast<double>(workH) / expH);
+        expW *= down;
+        expH *= down;
+    }
+
+    const int expectedW = static_cast<int>(std::lround(expW));
+    const int expectedH = static_cast<int>(std::lround(expH));
+    if (expectedW < 360 || expectedH < 320) {
+        return false;
+    }
+
+    const double expAspect = std::max(0.01, static_cast<double>(expectedW) / static_cast<double>(expectedH));
+    const double afterAspect = std::max(0.01, static_cast<double>(afterW) / static_cast<double>(afterH));
+    const double aspectLogDiff = std::abs(std::log(afterAspect / expAspect));
+
+    const bool heightCollapsed = (afterH < 240 && afterH * 2 <= expectedH && (afterH < 200 || aspectLogDiff >= 0.40));
+    const bool widthCollapsed = (afterW < 280 && afterW * 2 <= expectedW && (afterW < 200 || aspectLogDiff >= 0.40));
+    if (!heightCollapsed && !widthCollapsed) {
+        return false;
+    }
+
+    const int targetW = std::clamp(expectedW, 360, workW);
+    const int targetH = std::clamp(expectedH, 320, workH);
+    const int maxX = std::max<int>(static_cast<int>(workRc.left), static_cast<int>(workRc.right) - targetW);
+    const int maxY = std::max<int>(static_cast<int>(workRc.top), static_cast<int>(workRc.bottom) - targetH);
+    const int newX = std::clamp<int>(static_cast<int>(afterVisRc.left), static_cast<int>(workRc.left), maxX);
+    const int newY = std::clamp<int>(static_cast<int>(afterVisRc.top), static_cast<int>(workRc.top), maxY);
+    outRepairedVisRc = RECT{ newX, newY, newX + targetW, newY + targetH };
+    return true;
+}
+
+inline std::vector<ArSwitchWindowSnapshot> snapshot_resizable_windows_for_topology_switch() {
+    struct SnapCtx {
+        DWORD selfPid = 0;
+        std::vector<ArSwitchWindowSnapshot>* out = nullptr;
+    };
+    std::vector<ArSwitchWindowSnapshot> snaps;
+    SnapCtx ctx{ GetCurrentProcessId(), &snaps };
+
+    EnumWindows([](HWND hwnd, LPARAM lparam) -> BOOL {
+        auto* c = reinterpret_cast<SnapCtx*>(lparam);
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || IsZoomed(hwnd)) return TRUE;
+
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == 0 || pid == c->selfPid) return TRUE;
+
+        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if ((style & WS_THICKFRAME) == 0 || (style & WS_CAPTION) != WS_CAPTION) return TRUE;
+
+        LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((exStyle & WS_EX_TOOLWINDOW) && !(exStyle & WS_EX_APPWINDOW)) return TRUE;
+
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+            return TRUE;
+        }
+
+        wchar_t clsBuf[128]{};
+        int clsLen = GetClassNameW(hwnd, clsBuf, 128);
+        if (clsLen > 0) {
+            if (_wcsicmp(clsBuf, L"Progman") == 0 ||
+                _wcsicmp(clsBuf, L"WorkerW") == 0 ||
+                _wcsicmp(clsBuf, L"Shell_TrayWnd") == 0 ||
+                _wcsicmp(clsBuf, L"SecondaryTrayWnd") == 0 ||
+                _wcsicmp(clsBuf, L"Windows.UI.Core.CoreWindow") == 0 ||
+                _wcsicmp(clsBuf, L"XamlExplorerHostIslandWindow") == 0) {
+                return TRUE;
+            }
+        }
+
+        RECT visRc{};
+        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &visRc, sizeof(visRc)))) {
+            if (!GetWindowRect(hwnd, &visRc)) return TRUE;
+        }
+        const int visW = visRc.right - visRc.left;
+        const int visH = visRc.bottom - visRc.top;
+        if (visW < 120 || visH < 80) return TRUE;
+
+        ArSwitchWindowSnapshot s;
+        s.hwnd = hwnd;
+        s.pid = pid;
+        s.beforeVisW = visW;
+        s.beforeVisH = visH;
+        s.beforeDpi = query_window_dpi_safe(hwnd);
+        c->out->push_back(s);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    return snaps;
+}
+
+inline int repair_collapsed_windows_after_topology_switch(const std::vector<ArSwitchWindowSnapshot>& snaps) {
+    if (snaps.empty()) return 0;
+    if (((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000) != 0) {
+        return 0;
+    }
+
+    int repairedCount = 0;
+    for (const auto& s : snaps) {
+        HWND hw = s.hwnd;
+        if (!hw || !IsWindow(hw) || !IsWindowVisible(hw) || IsIconic(hw) || IsZoomed(hw) || IsHungAppWindow(hw)) {
+            continue;
+        }
+        DWORD pid = 0;
+        if (GetWindowThreadProcessId(hw, &pid) == 0 || pid != s.pid) {
+            continue;
+        }
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(hw, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+            continue;
+        }
+        LONG_PTR style = GetWindowLongPtrW(hw, GWL_STYLE);
+        if ((style & WS_THICKFRAME) == 0 || (style & WS_CAPTION) != WS_CAPTION) {
+            continue;
+        }
+        const DWORD targetTid = GetWindowThreadProcessId(hw, nullptr);
+        GUITHREADINFO gti{};
+        gti.cbSize = sizeof(gti);
+        if (targetTid != 0 && GetGUIThreadInfo(targetTid, &gti) && (gti.flags & GUI_INMOVESIZE) != 0) {
+            continue;
+        }
+
+        RECT outerRc{};
+        if (!GetWindowRect(hw, &outerRc)) continue;
+        RECT afterVisRc{};
+        if (FAILED(DwmGetWindowAttribute(hw, DWMWA_EXTENDED_FRAME_BOUNDS, &afterVisRc, sizeof(afterVisRc)))) {
+            afterVisRc = outerRc;
+        }
+        HMONITOR hmon = MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!hmon || !GetMonitorInfoW(hmon, &mi)) continue;
+
+        const uint32_t afterDpi = query_window_dpi_safe(hw);
+        RECT targetVisRc{};
+        if (!compute_collapsed_window_repair_rect(
+                s.beforeVisW, s.beforeVisH, s.beforeDpi,
+                afterVisRc, afterDpi, mi.rcWork, targetVisRc)) {
+            continue;
+        }
+
+        const int afterVisW = afterVisRc.right - afterVisRc.left;
+        const int afterVisH = afterVisRc.bottom - afterVisRc.top;
+        const int padW = std::clamp<int>((outerRc.right - outerRc.left) - afterVisW, 0, 64);
+        const int padH = std::clamp<int>((outerRc.bottom - outerRc.top) - afterVisH, 0, 64);
+        const int dxLeft = outerRc.left - afterVisRc.left;
+        const int dyTop = outerRc.top - afterVisRc.top;
+        const int targetW = targetVisRc.right - targetVisRc.left;
+        const int targetH = targetVisRc.bottom - targetVisRc.top;
+        const int newOuterX = targetVisRc.left + dxLeft;
+        const int newOuterY = targetVisRc.top + dyTop;
+        const int newOuterW = targetW + padW;
+        const int newOuterH = targetH + padH;
+        const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+
+        SetLastError(0);
+        BOOL ok = SetWindowPos(hw, nullptr, newOuterX, newOuterY, newOuterW, newOuterH, flags);
+        if (!ok && GetLastError() == ERROR_ACCESS_DENIED) {
+            ok = SysBridgeClient::instance().set_window_pos(hw, newOuterX, newOuterY, newOuterW, newOuterH, flags) ? TRUE : FALSE;
+        }
+        if (ok) {
+            repairedCount++;
+            DESK2XR_LOG_INFO("[display] Repaired topology-collapsed window hwnd=0x%llx %dx%d@%u -> %dx%d@%u (restored %dx%d)",
+                             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hw)),
+                             s.beforeVisW, s.beforeVisH, s.beforeDpi,
+                             afterVisW, afterVisH, afterDpi,
+                             targetW, targetH);
+        }
+    }
+    return repairedCount;
+}
+
 class DisplayTopologyManager {
 public:
     struct SavedPhysMonitor {
@@ -356,6 +572,7 @@ public:
         ScopedDisplayRestoreLock restoreGuard;
         write_active_data_dir_reg(m_dataDir);
         m_stop.store(false);
+        m_repairAlive->store(true, std::memory_order_release);
         m_userRequestedVirtualCount = 0;
         m_preArVirtualCount = 0;
         m_headlessAutoVirt = false;
@@ -438,6 +655,7 @@ public:
 
     void stop() {
         if (m_stop.exchange(true)) return;
+        m_repairAlive->store(false, std::memory_order_release);
         notify_staging_releasing();
         if (m_arOnlyMode.load()) {
             std::string err;
@@ -1257,7 +1475,11 @@ public:
         bool enable, int requestedVirtualCount, std::string& errOut,
         int defW = 0, int defH = 0, int defHz = 0, int defDpi = 0
     ) {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<ArSwitchWindowSnapshot> preSwitchWindows;
+        bool okResult = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            okResult = [&]() -> bool {
         if (enable) {
             m_shuttingDown.store(false);
             const bool secureNow = SysBridgeClient::instance().is_raw_secure_desktop_active() ||
@@ -1350,6 +1572,7 @@ public:
                 return false;
             }
 
+            preSwitchWindows = snapshot_resizable_windows_for_topology_switch();
             std::string ccdErr;
             if (!apply_virtual_only_ccd_locked(ccdErr, false)) {
                 if (curPhys == 0 && curVirt >= 1 && ccdErr == "secure_desktop_active_uac_or_lock" &&
@@ -1391,6 +1614,9 @@ public:
             notify_staging_releasing();
             m_stagingVirtualSlot.store(-1, std::memory_order_release);
             m_headlessAutoVirt = false;
+            if (!m_stop.load()) {
+                preSwitchWindows = snapshot_resizable_windows_for_topology_switch();
+            }
             bool restored = restore_all_displays_locked(errOut, m_savedPhys.empty());
             m_arOnlyMode.store(false);
             auto afterMons = enumerate_monitors();
@@ -1412,6 +1638,12 @@ public:
             DESK2XR_LOG_INFO("[display] Exited AR-Only Mode (restored=%d)", restored ? 1 : 0);
             return restored;
         }
+            }();
+        }
+        if (okResult && !preSwitchWindows.empty() && !m_stop.load()) {
+            schedule_post_topology_collapse_repair(std::move(preSwitchWindows));
+        }
+        return okResult;
     }
 
     bool emergency_restore_from_disk(std::string& errOut) {
@@ -3534,6 +3766,23 @@ private:
                          stagingId.c_str(), wantX, wantY, rc);
     }
 
+    void schedule_post_topology_collapse_repair(std::vector<ArSwitchWindowSnapshot> snaps) {
+        if (snaps.empty() || m_stop.load()) return;
+        repair_collapsed_windows_after_topology_switch(snaps);
+        auto alive = m_repairAlive;
+        try {
+            std::thread([snaps = std::move(snaps), alive = std::move(alive)]() {
+                for (int i = 0; i < 9; ++i) {
+                    if (!alive->load(std::memory_order_acquire)) return;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                if (!alive->load(std::memory_order_acquire)) return;
+                repair_collapsed_windows_after_topology_switch(snaps);
+            }).detach();
+        } catch (...) {
+        }
+    }
+
     std::string m_dataDir;
     std::string m_flagPath;
     std::string m_preserveUpdateFlagPath;
@@ -3555,6 +3804,7 @@ private:
 
     std::atomic<bool> m_arOnlyMode{ false };
     std::atomic<bool> m_stop{ false };
+    std::shared_ptr<std::atomic<bool>> m_repairAlive = std::make_shared<std::atomic<bool>>(true);
     std::atomic<bool> m_shuttingDown{ false };
     std::chrono::steady_clock::time_point m_lastArHotplugDetach{};
     std::atomic<DWORD> m_hotkeyTid{ 0 };

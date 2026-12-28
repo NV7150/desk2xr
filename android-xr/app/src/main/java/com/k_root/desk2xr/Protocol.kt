@@ -2039,6 +2039,63 @@ object Desk2XRProtocol {
         }
     }
 
+    fun saveHostWorkspace(ip: String, port: Int, token: String, workspace: String): Boolean {
+        val url = URL("http://$ip:$port/api/workspace/save")
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
+            requestMethod = "POST"
+            connectTimeout = 2500
+            readTimeout = 3500
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val payload = JSONObject().apply {
+                put("workspace", workspace)
+            }.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun restoreHostWorkspace(
+        ip: String,
+        port: Int,
+        token: String,
+        workspace: String,
+        minimizeUnseen: Boolean,
+        fallbackFrom: String = "",
+    ): Boolean {
+        val url = URL("http://$ip:$port/api/workspace/restore")
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
+            requestMethod = "POST"
+            connectTimeout = 2500
+            readTimeout = 4000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val payload = JSONObject().apply {
+                put("workspace", workspace)
+                put("minimize_unseen", minimizeUnseen)
+                if (fallbackFrom.isNotEmpty()) put("fallback_from", fallbackFrom)
+            }.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
     fun isNewerSemver(currentVer: String, candidateVer: String): Boolean =
         StreamWireCodec.isNewerSemver(currentVer, candidateVer)
 }

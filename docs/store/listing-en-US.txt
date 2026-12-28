@@ -13,10 +13,10 @@ Connectivity (Wi-Fi, Tailscale & USB Wired):
 - USB Wired: Automatic adb reverse bridge (ultra-low latency, works even without Wi-Fi) with no separate ADB install required on Windows.
 - Seamless Handover: Plug or unplug USB mid-session without closing your floating windows.
 
-Key Features (v0.4.5):
+Key Features (v0.4.6):
 - Built-in Zero-VPN Tailscale (4 OSes): Optional embedded tsnet (BSD-3-Clause) on Windows, macOS, Ubuntu & Android XR — no VPN app or VpnService needed, auto-yields to OS Tailscale, zero telemetry.
 - Home Space Coexistence + Optional Full Space Cockpit: Keep PC screens alongside native XR apps, or toggle into Full Space with two-layer presets, customizable palm gesture bar, Spatial Pose v2, hand-tracking auto-recovery, XR preset menu, 6DoF group movement, follow mode, and smoothed head-turn passthrough (12.5% max transparency, 1.0s hold).
-- App Window Mode & 3-OS Launcher: Unified icon grid for Windows taskbar, macOS Dock (popup compositing), and Ubuntu Linux Mutter/GNOME Favorites (Wayland CSD crop) with deduplication, hover thumbnails (x), Jump Lists, GPU overlays, no-VDD Apps default, aspect-preserving Full Space resize, background video anti-occlusion, notifications, BT keyboard grab, Win11 IME overlay, rcWork clamp, and reliable AR-Only/blackout recovery.
+- App Window Mode & 3-OS Launcher: Unified icon grid for Windows taskbar, macOS Dock (popup compositing), and Ubuntu Linux Mutter/GNOME Favorites (Wayland CSD crop) with deduplication, hover thumbnails (x), Jump Lists, GPU overlays, no-VDD Apps default, per-tab state save/restore (Full Space pose only), aspect-safe sub-256px resize, anti-occlusion, notifications, BT grab, IME overlay, rcWork clamp, and AR-Only recovery.
 - Multi-OS Spatial KVM: Steer Windows 11, macOS, Ubuntu Linux, and native XR apps from one keyboard and mouse with two-way text, image, and file copy-paste.
 - AV1 & 10-bit HEVC Low-Latency Streaming: Hardware-accelerated NVENC / Media Foundation / VideoToolbox encoding, 0 Mbps idle keepalive, off-view FPS capping, live codec switching, and pure-black SDR rendering for optical see-through displays.
 - Virtual Displays (MttVDD) & AR-Only Mode: Create up to 4 virtual screens, reshape live aspect ratios (including ultrawide and portrait), and rearrange layouts via drag-and-drop.

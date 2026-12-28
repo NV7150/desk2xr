@@ -98,8 +98,8 @@ object HostAppPresetStore {
                     appName = cleanName,
                     process = w.process,
                     instanceIndex = instIdx,
-                    width = w.width.coerceAtLeast(360),
-                    height = w.height.coerceAtLeast(240),
+                    width = w.width.coerceAtLeast(120),
+                    height = w.height.coerceAtLeast(80),
                     resizable = w.resizable,
                 )
             )
@@ -187,8 +187,8 @@ object HostAppPresetStore {
             appName = o.optString("app_name", appId),
             process = o.optString("process", ""),
             instanceIndex = o.optInt("instance_index", 0),
-            width = o.optInt("width", 1280).coerceAtLeast(360),
-            height = o.optInt("height", 800).coerceAtLeast(240),
+            width = o.optInt("width", 1280).coerceAtLeast(120),
+            height = o.optInt("height", 800).coerceAtLeast(80),
             resizable = o.optBoolean("resizable", true),
         )
     }

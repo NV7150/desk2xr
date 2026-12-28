@@ -632,6 +632,10 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
             send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
             return true;
         }
+        if (changed) {
+            WindowStagingManager::instance().notify_window_resized(hw);
+            m_workspaceMgr.notify_user_resized(hw);
+        }
         std::ostringstream os;
         os << "{\"ok\":true"
            << ",\"applied_width\":" << appW
@@ -744,6 +748,40 @@ inline bool Desk2XRHostServer::handle_display_route(
 ) {
     if (method == "GET" && path == "/api/display/state") {
         send_http_json(s, 200, "OK", m_displayMgr.get_state_json());
+        return true;
+    }
+
+    if (method == "POST" && path == "/api/workspace/save") {
+        std::string ws = ascii_lower_copy(extract_json_string(body, "workspace"));
+        if (ws != "monitors" && ws != "apps") {
+            send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_workspace\"}");
+            return true;
+        }
+        m_workspaceMgr.save_workspace(ws);
+        std::ostringstream os;
+        os << "{\"ok\":true,\"workspace\":\"" << json_escape(ws)
+           << "\",\"has_snapshot\":" << (m_workspaceMgr.has_snapshot(ws) ? "true" : "false") << "}";
+        send_http_json(s, 200, "OK", os.str());
+        return true;
+    }
+
+    if (method == "POST" && path == "/api/workspace/restore") {
+        std::string ws = ascii_lower_copy(extract_json_string(body, "workspace"));
+        if (ws != "monitors" && ws != "apps") {
+            send_http_json(s, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_workspace\"}");
+            return true;
+        }
+        bool minimizeUnseen = extract_json_bool(body, "minimize_unseen", false);
+        std::string fallbackFrom = ascii_lower_copy(extract_json_string(body, "fallback_from"));
+        const bool hadSnap = m_workspaceMgr.has_snapshot(ws);
+        const int applied = m_workspaceMgr.restore_workspace(
+            ws, minimizeUnseen, /*scheduleSettle=*/true, fallbackFrom
+        );
+        std::ostringstream os;
+        os << "{\"ok\":true,\"workspace\":\"" << json_escape(ws)
+           << "\",\"had_snapshot\":" << (hadSnap ? "true" : "false")
+           << ",\"applied\":" << applied << "}";
+        send_http_json(s, 200, "OK", os.str());
         return true;
     }
 

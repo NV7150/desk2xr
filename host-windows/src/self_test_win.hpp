@@ -34,6 +34,8 @@
 #include "notification_watch_win.hpp"
 #include "window_tools_win.hpp"
 #include "window_anti_occlusion_win.hpp"
+#include "window_staging_win.hpp"
+#include "window_workspace_win.hpp"
 #include "shell_taskbar_win.hpp"
 #include "cursor_vis_win.hpp"
 #include "audio.hpp"
@@ -653,6 +655,36 @@ inline int run_self_test() {
         compute_scaled_encode_size(1921, 1081, 0, sw, sh);
         if ((sw & 1u) != 0 || (sh & 1u) != 0) {
             std::fprintf(stderr, "FAIL [scale]: odd align %ux%u\n", sw, sh);
+            return 16;
+        }
+        compute_scaled_encode_size(989, 129, 0, sw, sh);
+        if (sw != 1962 || sh != 256) {
+            std::fprintf(stderr, "FAIL [scale]: 989x129@0 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        compute_scaled_encode_size(989, 129, 2560, sw, sh);
+        if (sw != 1962 || sh != 256) {
+            std::fprintf(stderr, "FAIL [scale]: 989x129@2560 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        compute_scaled_encode_size(129, 989, 0, sw, sh);
+        if (sw != 256 || sh != 1962) {
+            std::fprintf(stderr, "FAIL [scale]: 129x989@0 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        compute_scaled_encode_size(160, 100, 0, sw, sh);
+        if (sw != 410 || sh != 256) {
+            std::fprintf(stderr, "FAIL [scale]: 160x100@0 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        compute_scaled_encode_size(2400, 120, 0, sw, sh);
+        if (sw != 4096 || sh != 256) {
+            std::fprintf(stderr, "FAIL [scale]: 2400x120@0 -> %ux%u\n", sw, sh);
+            return 16;
+        }
+        compute_scaled_encode_size(0, 0, 0, sw, sh);
+        if (sw != 256 || sh != 256) {
+            std::fprintf(stderr, "FAIL [scale]: 0x0@0 -> %ux%u\n", sw, sh);
             return 16;
         }
         if (sizeof(KuiPacket) != 32) {
@@ -4926,19 +4958,27 @@ inline int run_self_test() {
             const bool wasStaged = WindowStagingManager::instance().is_hwnd_staged(hwDyn);
             RECT movedDyn{};
             GetWindowRect(hwDyn, &movedDyn);
+            // Resize while staged and verify notify_window_resized prevents restoring the stale origW/origH
+            SetWindowPos(hwDyn, nullptr, 0, 0, 560, 440, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            Sleep(20);
+            WindowStagingManager::instance().notify_window_resized(hwDyn);
             WindowStagingManager::instance().restore_all();
             Sleep(40);
             RECT restoredDyn{};
             GetWindowRect(hwDyn, &restoredDyn);
+            const int restoredW = restoredDyn.right - restoredDyn.left;
+            const int restoredH = restoredDyn.bottom - restoredDyn.top;
             const bool movedOk = std::abs(movedDyn.left - 720) <= 32;
+            const bool sizeSyncedOk = (std::abs(restoredW - 560) <= 8) && (std::abs(restoredH - 440) <= 8);
             const bool restoredOk = (WindowStagingManager::instance().staged_count() == 0) &&
                                     (std::abs(restoredDyn.left - origDyn.left) <= 4) &&
-                                    (std::abs(restoredDyn.top - origDyn.top) <= 4);
+                                    (std::abs(restoredDyn.top - origDyn.top) <= 4) &&
+                                    sizeSyncedOk;
             cleanup();
             if (!dynAoOk || !wasStaged || !movedOk || !restoredOk) {
-                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: live test failed (dynAo=%d staged=%d moved=%d [%ld] restored=%d [%ld,%ld vs %ld,%ld])\n",
+                std::fprintf(stderr, "FAIL [WindowStagingAndMotion]: live test failed (dynAo=%d staged=%d moved=%d [%ld] restored=%d [%ld,%ld %dx%d vs %ld,%ld 560x440])\n",
                              dynAoOk ? 1 : 0, wasStaged ? 1 : 0, movedOk ? 1 : 0, movedDyn.left,
-                             restoredOk ? 1 : 0, restoredDyn.left, restoredDyn.top, origDyn.left, origDyn.top);
+                             restoredOk ? 1 : 0, restoredDyn.left, restoredDyn.top, restoredW, restoredH, origDyn.left, origDyn.top);
                 return 119;
             }
         }
@@ -5002,6 +5042,215 @@ inline int run_self_test() {
             return 120;
         }
         std::printf("PASS [TaskbarAppIdMatchAndDedupe]: processStart + Squirrel + MSEdge + raw dedupe + unambiguous fallback verified\n");
+    }
+
+    // Regression: AR-Only topology switch window-collapse repair math & guardrails
+    {
+        const RECT workRc{ 0, 0, 2560, 1540 };
+        RECT rep{};
+
+        // 1. 820x1060@120 -> 989x129@120 in bottom-right corner -> repair to 820x1060 inside work area
+        const bool c1 = compute_collapsed_window_repair_rect(820, 1060, 120u, RECT{ 1571, 1411, 2560, 1540 }, 120u, workRc, rep);
+        const bool c1Ok = c1 && (rep.right - rep.left == 820) && (rep.bottom - rep.top == 1060) &&
+                          rep.left >= workRc.left && rep.top >= workRc.top && rep.right <= workRc.right && rep.bottom <= workRc.bottom;
+
+        // 2. 2496x1540@192 -> 989x129@120 -> DPI scaled 1560x963 inside work area
+        const bool c2 = compute_collapsed_window_repair_rect(2496, 1540, 192u, RECT{ 1571, 1411, 2560, 1540 }, 120u, workRc, rep);
+        const int c2W = rep.right - rep.left;
+        const int c2H = rep.bottom - rep.top;
+        const bool c2Ok = c2 && std::abs(c2W - 1560) <= 2 && std::abs(c2H - 963) <= 2 &&
+                          rep.left >= workRc.left && rep.top >= workRc.top && rep.right <= workRc.right && rep.bottom <= workRc.bottom;
+
+        // 3. 900x400@192 -> 450x200@96 -> legitimate DPI shrink, NOT repaired
+        const bool c3Ok = !compute_collapsed_window_repair_rect(900, 400, 192u, RECT{ 100, 100, 550, 300 }, 96u, workRc, rep);
+
+        // 4. 600x160@120 -> 600x160@120 -> intentionally slim bar, NOT repaired
+        const bool c4Ok = !compute_collapsed_window_repair_rect(600, 160, 120u, RECT{ 100, 100, 700, 260 }, 120u, workRc, rep);
+
+        // 5. 1200x800@120 -> 180x800@120 -> width collapse, repaired to 1200x800 inside work area
+        const bool c5 = compute_collapsed_window_repair_rect(1200, 800, 120u, RECT{ 2380, 100, 2560, 900 }, 120u, workRc, rep);
+        const bool c5Ok = c5 && (rep.right - rep.left == 1200) && (rep.bottom - rep.top == 800) &&
+                          rep.left >= workRc.left && rep.top >= workRc.top && rep.right <= workRc.right && rep.bottom <= workRc.bottom;
+
+        // 6. 2400x1500@120 -> 1800x1200@120 -> normal resize, NOT repaired
+        const bool c6Ok = !compute_collapsed_window_repair_rect(2400, 1500, 120u, RECT{ 100, 100, 1900, 1300 }, 120u, workRc, rep);
+
+        if (!c1Ok || !c2Ok || !c3Ok || !c4Ok || !c5Ok || !c6Ok) {
+            std::fprintf(stderr, "FAIL [TopologyCollapseRepair]: c1=%d c2=%d(%dx%d) c3=%d c4=%d c5=%d c6=%d\n",
+                         c1Ok ? 1 : 0, c2Ok ? 1 : 0, c2W, c2H, c3Ok ? 1 : 0, c4Ok ? 1 : 0, c5Ok ? 1 : 0, c6Ok ? 1 : 0);
+            return 121;
+        }
+        std::printf("PASS [TopologyCollapseRepair]: height/width collapse repair & DPI/slim-bar guardrails verified\n");
+    }
+
+    // Regression: per-tab WindowWorkspaceManager identity keying, DPI/clamp math, restore planner & live Win32 test
+    {
+        // 1. WindowIdentityKey::matches
+        const HWND h1 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xA001));
+        const HWND h2 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xA002));
+        const WindowIdentityKey k1{ h1, 1000u, 555000ULL };
+        const WindowIdentityKey k1Same{ h1, 1000u, 555000ULL };
+        const WindowIdentityKey k1Recycled{ h1, 1000u, 999000ULL };
+        const WindowIdentityKey k2SamePid{ h2, 1000u, 555000ULL };
+        const bool idOk = k1.matches(k1Same) &&
+                          !k1.matches(k1Recycled) &&
+                          !k1.matches(k2SamePid) &&
+                          !k1.matches(WindowIdentityKey{ h1, 1001u, 555000ULL });
+
+        // 2. compute_workspace_restore_vis_rect
+        const RECT workRc{ 0, 0, 2560, 1540 };
+        RECT outRc{};
+        const bool r1 = compute_workspace_restore_vis_rect(
+            RECT{ 100, 80, 1100, 880 }, 120u, RECT{ 40, 40, 2370, 860 }, 120u, workRc, true, outRc);
+        const bool r1Ok = r1 && outRc.left == 100 && outRc.top == 80 &&
+                          (outRc.right - outRc.left == 1000) && (outRc.bottom - outRc.top == 800);
+
+        const bool r2 = compute_workspace_restore_vis_rect(
+            RECT{ 2000, 100, 4000, 1600 }, 96u, RECT{ 100, 100, 900, 700 }, 192u, workRc, true, outRc);
+        const int r2W = outRc.right - outRc.left;
+        const int r2H = outRc.bottom - outRc.top;
+        const bool r2Ok = r2 && r2W <= 2560 && r2H <= 1540 &&
+                          outRc.left >= workRc.left && outRc.top >= workRc.top &&
+                          outRc.right <= workRc.right && outRc.bottom <= workRc.bottom;
+
+        const bool r3 = compute_workspace_restore_vis_rect(
+            RECT{ 2500, 1500, 2900, 1800 }, 120u, RECT{ 100, 100, 420, 340 }, 120u, workRc, false, outRc);
+        const bool r3Ok = r3 && (outRc.right - outRc.left == 320) && (outRc.bottom - outRc.top == 240) &&
+                          outRc.right <= workRc.right && outRc.bottom <= workRc.bottom;
+
+        // 3. plan_workspace_restore_actions
+        const HWND hChrome1 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB001));
+        const HWND hChrome2 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB002));
+        const HWND hSlack   = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB003));
+        const HWND hNotepad = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB004));
+        const HWND hGame    = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB005));
+        const HWND hTouched = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB006));
+
+        std::vector<SavedWorkspaceWindowState> saved = {
+            { WindowIdentityKey{ hChrome1, 200u, 111ULL }, WorkspaceShowState::Normal,    RECT{ 50, 50, 950, 850 },   120u, true },
+            { WindowIdentityKey{ hChrome2, 200u, 111ULL }, WorkspaceShowState::Normal,    RECT{ 1000, 50, 1900, 850 }, 120u, true },
+            { WindowIdentityKey{ hSlack,   201u, 222ULL }, WorkspaceShowState::Minimized, RECT{ 100, 100, 900, 700 },  120u, true },
+            { WindowIdentityKey{ hTouched, 204u, 555ULL }, WorkspaceShowState::Normal,    RECT{ 10, 10, 510, 410 },    120u, true },
+        };
+        std::vector<LiveWorkspaceWindow> live = {
+            { WindowIdentityKey{ hChrome1, 200u, 111ULL }, WorkspaceShowState::Normal, RECT{ 50, 50, 2380, 870 },    RECT{}, 120u, true,  false },
+            { WindowIdentityKey{ hChrome2, 200u, 111ULL }, WorkspaceShowState::Normal, RECT{ 1002, 51, 1902, 851 },  RECT{}, 120u, true,  false },
+            { WindowIdentityKey{ hSlack,   201u, 222ULL }, WorkspaceShowState::Normal, RECT{ 100, 100, 900, 700 },   RECT{}, 120u, true,  false },
+            { WindowIdentityKey{ hNotepad, 202u, 333ULL }, WorkspaceShowState::Normal, RECT{ 200, 200, 800, 600 },   RECT{}, 120u, true,  false },
+            { WindowIdentityKey{ hGame,    203u, 444ULL }, WorkspaceShowState::Normal, RECT{ 0, 0, 2560, 1600 },     RECT{}, 120u, false, true  },
+            { WindowIdentityKey{ hTouched, 204u, 555ULL }, WorkspaceShowState::Normal, RECT{ 20, 20, 1200, 900 },    RECT{}, 120u, true,  false },
+        };
+        std::unordered_set<HWND> touched{ hTouched };
+
+        const auto emptyNoSnap = plan_workspace_restore_actions(false, saved, live, touched, true, workRc);
+        const auto pass1 = plan_workspace_restore_actions(true, saved, live, touched, true, workRc);
+        const auto pass2 = plan_workspace_restore_actions(true, saved, live, touched, false, workRc);
+
+        auto findAct = [](const std::vector<WorkspaceRestoreAction>& list, HWND target) -> const WorkspaceRestoreAction* {
+            for (const auto& a : list) if (a.hwnd == target) return &a;
+            return nullptr;
+        };
+        const auto* a1C1 = findAct(pass1, hChrome1);
+        const auto* a1C2 = findAct(pass1, hChrome2);
+        const auto* a1Sl = findAct(pass1, hSlack);
+        const auto* a1Np = findAct(pass1, hNotepad);
+        const auto* a1Gm = findAct(pass1, hGame);
+        const auto* a1Tc = findAct(pass1, hTouched);
+
+        const auto* a2C1 = findAct(pass2, hChrome1);
+        const auto* a2Sl = findAct(pass2, hSlack);
+        const auto* a2Np = findAct(pass2, hNotepad);
+
+        const bool planOk =
+            emptyNoSnap.empty() &&
+            a1C1 && a1C1->kind == WorkspaceRestoreActionKind::RestoreNormal &&
+            (a1C1->targetVisRect.right - a1C1->targetVisRect.left == 900) &&
+            (a1C1->targetVisRect.bottom - a1C1->targetVisRect.top == 800) &&
+            !a1C2 &&
+            a1Sl && a1Sl->kind == WorkspaceRestoreActionKind::Minimize &&
+            a1Np && a1Np->kind == WorkspaceRestoreActionKind::Minimize &&
+            !a1Gm &&
+            !a1Tc &&
+            a2C1 && a2C1->kind == WorkspaceRestoreActionKind::RestoreNormal &&
+            !a2Sl &&
+            !a2Np;
+
+        // 4. Live Win32 test with 2 temporary layered windows
+        bool liveOk = false;
+        int restoredWA = 0, restoredHA = 0;
+        BOOL bMin = FALSE;
+        {
+            const wchar_t* kWsCls = L"Desk2XR_WsTestClass";
+            WNDCLASSW wc{};
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.hbrBackground = CreateSolidBrush(RGB(40, 80, 120));
+            wc.lpszClassName = kWsCls;
+            ATOM atom = RegisterClassW(&wc);
+
+            HWND hwA = CreateWindowExW(WS_EX_LAYERED, kWsCls, L"D2XR_WS_Test_A",
+                                       WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                       120, 120, 480, 520, nullptr, nullptr, wc.hInstance, nullptr);
+            HWND hwB = nullptr;
+            WindowWorkspaceManager mgr;
+            auto cleanup = [&]() {
+                mgr.stop();
+                mgr.reset_for_test();
+                if (hwB) DestroyWindow(hwB);
+                if (hwA) DestroyWindow(hwA);
+                if (atom) UnregisterClassW(kWsCls, wc.hInstance);
+                if (wc.hbrBackground) DeleteObject(wc.hbrBackground);
+            };
+            if (hwA) {
+                SetLayeredWindowAttributes(hwA, 0, 255, LWA_ALPHA);
+                Sleep(30);
+                RECT origA{};
+                GetWindowRect(hwA, &origA);
+                const int origWA = origA.right - origA.left;
+                const int origHA = origA.bottom - origA.top;
+
+                mgr.save_workspace("apps", /*includeSelfTestHwnds=*/true);
+
+                // Resize hwA to wide shape and spawn new window hwB absent from "apps"
+                SetWindowPos(hwA, nullptr, 140, 140, 760, 280, SWP_NOZORDER | SWP_NOACTIVATE);
+                hwB = CreateWindowExW(WS_EX_LAYERED, kWsCls, L"D2XR_WS_Test_B",
+                                      WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                      200, 200, 420, 320, nullptr, nullptr, wc.hInstance, nullptr);
+                if (hwB) {
+                    SetLayeredWindowAttributes(hwB, 0, 255, LWA_ALPHA);
+                    Sleep(30);
+                    mgr.restore_workspace("apps", /*minimizeUnseen=*/true, /*scheduleSettle=*/false, "", /*includeSelfTestHwnds=*/true);
+                    const DWORD waitEnd = GetTickCount() + 250u;
+                    MSG msg{};
+                    while (static_cast<LONG>(waitEnd - GetTickCount()) > 0) {
+                        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        if (IsIconic(hwB)) break;
+                        Sleep(10);
+                    }
+                    RECT afterA{};
+                    GetWindowRect(hwA, &afterA);
+                    restoredWA = afterA.right - afterA.left;
+                    restoredHA = afterA.bottom - afterA.top;
+                    bMin = IsIconic(hwB);
+                    liveOk = (std::abs(restoredWA - origWA) <= 8) &&
+                             (std::abs(restoredHA - origHA) <= 8) &&
+                             (bMin != FALSE);
+                }
+            }
+            cleanup();
+        }
+
+        if (!idOk || !r1Ok || !r2Ok || !r3Ok || !planOk || !liveOk) {
+            std::fprintf(stderr,
+                "FAIL [WindowWorkspaceTabState]: id=%d r=(%d%d%d) plan=%d live=%d(wA=%d hA=%d bMin=%d)\n",
+                idOk ? 1 : 0, r1Ok ? 1 : 0, r2Ok ? 1 : 0, r3Ok ? 1 : 0,
+                planOk ? 1 : 0, liveOk ? 1 : 0, restoredWA, restoredHA, bMin ? 1 : 0);
+            return 122;
+        }
+        std::printf("PASS [WindowWorkspaceTabState]: HWND+PID+CreateTime keying, DPI/clamp math, planner, and live Win32 restore/minimize verified\n");
     }
 
     std::printf("ALL SELF-TESTS PASSED\n");

@@ -75,6 +75,7 @@ Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开
 - **App Window 模式、三系统启动器、防遮挡与 IME 候选叠加（`v0.4.4`）**：统一汇集 Windows 任务栏、macOS Dock（支持弹窗合成）、Ubuntu Linux Mutter `RecordWindow`（GNOME 收藏与 Wayland CSD 阴影裁剪）的固定应用与运行中窗口，支持去重匹配、多窗口角标、可关闭缩略图、无 VDD 非管理员主机默认进入 Apps 页、Full Space 等比实时缩放、跳转列表、GPU 叠加层、防遮挡保持后台视频播放、0 Mbps 保活、视野外限帧、零拷贝与奇数尺寸 1:1 裁剪、通知中继、蓝牙键盘抓取、安全 ASCII 软键盘、Win11 IME 叠加、`rcWork` 限制及重连/解锁后 AR 专属与自动熄屏恢复
 - **三系统远程锁屏、Lock/UAC 磁贴与自动锁屏（`v0.4.4`）**：可从 XR 面板锁定 Windows / macOS / Ubuntu Linux，支持三系统锁屏自动打开（含 Apps 页 Lock/UAC 磁贴、macOS 锁屏唤醒与 ASCII 按键输入）及意外断线自动锁屏
 - **四平台内置免 VPN Tailscale（`v0.4.5`）**：在 Windows、macOS、Ubuntu Linux 主机与 Android XR 上内置用户态 Tailscale（`tsnet`, BSD-3-Clause），无需单独安装 VPN 应用或申请 `VpnService` 权限；系统级 Tailscale 运行时自动让路，二进制体积精简约 21–23%，并提供全部 35 种语言 UI（[指南](../tailscale-remote-access.md)）
+- **标签页窗口状态保存/恢复与 App Window 比例保护（`v0.4.6`）**：按 `HWND + PID + 进程创建时间` 唯一标识为 `Monitors`/`Apps` 标签页分别保存并恢复窗口位置、尺寸与最小化状态（多浏览器窗口互不冲突），切回时最小化新增窗口，仅在 Full Space 精确恢复 3D 姿态/尺寸/缩放（Home Space 不自动弹窗），并新增暂存缩放同步、拓扑塌陷修复与低于 256px 等比缩放
 
 ## 部署示例：多 PC 空间 KVM
 

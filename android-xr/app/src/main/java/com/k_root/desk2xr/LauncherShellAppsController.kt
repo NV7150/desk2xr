@@ -254,19 +254,41 @@ internal suspend fun LauncherActivity.restoreMonitorsModeFromAppsSuspend(
                 withContext(Dispatchers.IO) { Desk2XRProtocol.setPhysicalBlackout(ip, port, token, true) }
             }.getOrDefault(st)
         }
+        withContext(Dispatchers.IO) {
+            Desk2XRProtocol.restoreHostWorkspace(
+                ip, port, token,
+                workspace = "monitors",
+                minimizeUnseen = true,
+                fallbackFrom = "apps",
+            )
+        }
+        delay(90L)
         if (currentHostKey() == hostKey) {
             lastDisplayState = st
             updateDisplayControlUi(st)
-            val res = if (topologyChanged) {
+            val res = runCatching {
                 withContext(Dispatchers.IO) { Desk2XRProtocol.fetchSources(ip, port, token) }
-            } else {
-                lastSources
-            }
+            }.getOrNull() ?: lastSources
             if (res != null) {
                 lastMonitors = res.monitors
                 recordHostMonitors(hostKey, res.monitors)
                 lastSources = res
                 StreamWindowRegistry.reconcileWithSources(this, hostKey, res)
+                if (FullSpaceSessionController.isFullSpaceActive &&
+                    FullSpaceSessionController.hasSavedTabWorkspace(hostKey, "monitors")
+                ) {
+                    FullSpaceSessionController.restoreFullSpaceTabWorkspace(
+                        hostKey = hostKey,
+                        mode = "monitors",
+                        host = host,
+                        ip = ip,
+                        token = token,
+                        sources = res,
+                        fps = selectedFps,
+                        bitrateMbps = selectedBitrateMbps,
+                        codec = selectedCodec,
+                    )
+                }
                 renderSources(ip, res)
                 updateBulkMonitorButton()
                 refreshToggleStates()
@@ -295,10 +317,19 @@ internal suspend fun LauncherActivity.restoreMonitorsModeFromAppsSuspend(
                     dpi = defPreset.dpi,
                 )
             }
-            res = withContext(Dispatchers.IO) { Desk2XRProtocol.fetchSources(ip, port, token) }
-        } else if (res == null) {
-            res = withContext(Dispatchers.IO) { Desk2XRProtocol.fetchSources(ip, port, token) }
         }
+        withContext(Dispatchers.IO) {
+            Desk2XRProtocol.restoreHostWorkspace(
+                ip, port, token,
+                workspace = "monitors",
+                minimizeUnseen = true,
+                fallbackFrom = "apps",
+            )
+        }
+        delay(90L)
+        res = runCatching {
+            withContext(Dispatchers.IO) { Desk2XRProtocol.fetchSources(ip, port, token) }
+        }.getOrNull() ?: res
         if (currentHostKey() == hostKey && res != null) {
             lastDisplayState = st
             updateDisplayControlUi(st)
@@ -306,9 +337,23 @@ internal suspend fun LauncherActivity.restoreMonitorsModeFromAppsSuspend(
             recordHostMonitors(hostKey, res.monitors)
             lastSources = res
             StreamWindowRegistry.reconcileWithSources(this, hostKey, res)
-            if (StreamWindowRegistry.openMonitorCountForHost(hostKey) == 0) {
-                val targets = res.monitors.filter { it.isVirtual }.ifEmpty { res.monitors }
-                openMonitorBatch(ip, hostKey, targets, res.monitors)
+            if (FullSpaceSessionController.isFullSpaceActive) {
+                if (FullSpaceSessionController.hasSavedTabWorkspace(hostKey, "monitors")) {
+                    FullSpaceSessionController.restoreFullSpaceTabWorkspace(
+                        hostKey = hostKey,
+                        mode = "monitors",
+                        host = host,
+                        ip = ip,
+                        token = token,
+                        sources = res,
+                        fps = selectedFps,
+                        bitrateMbps = selectedBitrateMbps,
+                        codec = selectedCodec,
+                    )
+                } else if (StreamWindowRegistry.openMonitorCountForHost(hostKey) == 0) {
+                    val targets = res.monitors.filter { it.isVirtual }.ifEmpty { res.monitors }
+                    openMonitorBatch(ip, hostKey, targets, res.monitors)
+                }
             }
             renderSources(ip, res)
             updateBulkMonitorButton()
@@ -335,6 +380,9 @@ internal fun LauncherActivity.setStageMode(mode: String) {
     if (mode == "apps") {
         closeAllMonitorSettings()
         if (hKey.isNotEmpty()) {
+            if (prevMode != "apps") {
+                FullSpaceSessionController.captureFullSpaceTabWorkspace(hKey, "monitors")
+            }
             StreamWindowRegistry.closeMonitorsForHost(this, hKey)
             StreamWindowRegistry.clearSecureDesktopUserDismissal(hKey)
             if (prevMode != "apps") {
@@ -351,6 +399,7 @@ internal fun LauncherActivity.setStageMode(mode: String) {
         if (isCurrentHostConnected && h != null && !tok.isNullOrEmpty() && hKey.isNotEmpty() && !isBusyTopology) {
             val initSt = if (prevMode != "apps") lastDisplayState else null
             isBusyTopology = true
+            suppressAppsAutoPopDepth++
             scope.launch {
                 try {
                     val ip = h.ip.ifEmpty { lastConnectedIp }
@@ -378,31 +427,64 @@ internal fun LauncherActivity.setStageMode(mode: String) {
                         }
                         return@launch
                     }
+                    if (prevMode != "apps") {
+                        withContext(Dispatchers.IO) {
+                            Desk2XRProtocol.saveHostWorkspace(ip, h.port, tok, "monitors")
+                        }
+                    }
                     val (newSt, newRes) = ensureAppsModeDisplayIsolationSuspend(h, hKey, tok, initSt)
                     if (currentHostKey() == hKey) {
                         if (newSt != null) {
                             lastDisplayState = newSt
                             updateDisplayControlUi(newSt)
                         }
-                        if (newRes != null) {
-                            lastMonitors = newRes.monitors
-                            recordHostMonitors(hKey, newRes.monitors)
-                            lastSources = newRes
-                            StreamWindowRegistry.reconcileWithSources(this@setStageMode, hKey, newRes)
-                            if (prevMode != "apps") {
-                                seedKnownAppWindowsBaseline(hKey, newRes.windows)
+                        if (prevMode != "apps") {
+                            withContext(Dispatchers.IO) {
+                                Desk2XRProtocol.restoreHostWorkspace(
+                                    ip, h.port, tok,
+                                    workspace = "apps",
+                                    minimizeUnseen = true,
+                                    fallbackFrom = "monitors",
+                                )
                             }
-                            renderSources(ip, newRes)
-                        } else {
-                            refreshAppWindowsNow()
+                            delay(90L)
                         }
-                        updateBulkMonitorButton()
-                        if (newSt != null) {
-                            val uiS = AppI18n.s(this@setStageMode)
-                            statusText.text = when {
-                                newSt.arOnlyMode -> AppI18n.fmt(uiS.arOnlyRunningFmt, ip, newSt.virtualCount)
-                                newSt.physicalBlackout -> AppI18n.fmt(uiS.blackoutActiveStatusFmt, h.name)
-                                else -> statusText.text
+                        val freshRes = runCatching {
+                            withContext(Dispatchers.IO) { Desk2XRProtocol.fetchSources(ip, h.port, tok) }
+                        }.getOrNull() ?: newRes
+                        if (currentHostKey() == hKey) {
+                            if (freshRes != null) {
+                                lastMonitors = freshRes.monitors
+                                recordHostMonitors(hKey, freshRes.monitors)
+                                lastSources = freshRes
+                                StreamWindowRegistry.reconcileWithSources(this@setStageMode, hKey, freshRes)
+                                seedKnownAppWindowsBaseline(hKey, freshRes.windows)
+                                if (FullSpaceSessionController.isFullSpaceActive && prevMode != "apps") {
+                                    FullSpaceSessionController.restoreFullSpaceTabWorkspace(
+                                        hostKey = hKey,
+                                        mode = "apps",
+                                        host = h,
+                                        ip = ip,
+                                        token = tok,
+                                        sources = freshRes,
+                                        fps = selectedFps,
+                                        bitrateMbps = selectedBitrateMbps,
+                                        codec = selectedCodec,
+                                    )
+                                    refreshToggleStates()
+                                }
+                                renderSources(ip, freshRes)
+                            } else {
+                                refreshAppWindowsNow()
+                            }
+                            updateBulkMonitorButton()
+                            if (newSt != null) {
+                                val uiS = AppI18n.s(this@setStageMode)
+                                statusText.text = when {
+                                    newSt.arOnlyMode -> AppI18n.fmt(uiS.arOnlyRunningFmt, ip, newSt.virtualCount)
+                                    newSt.physicalBlackout -> AppI18n.fmt(uiS.blackoutActiveStatusFmt, h.name)
+                                    else -> statusText.text
+                                }
                             }
                         }
                     }
@@ -431,6 +513,7 @@ internal fun LauncherActivity.setStageMode(mode: String) {
                         statusText.text = formatModeSwitchError(e.message ?: "")
                     }
                 } finally {
+                    suppressAppsAutoPopDepth = (suppressAppsAutoPopDepth - 1).coerceAtLeast(0)
                     isBusyTopology = false
                 }
             }
@@ -446,6 +529,9 @@ internal fun LauncherActivity.setStageMode(mode: String) {
         flyoutRemoteCloseJob = null
         lastRenderedFlyoutOpenState = false
         if (hKey.isNotEmpty()) {
+            if (prevMode == "apps") {
+                FullSpaceSessionController.captureFullSpaceTabWorkspace(hKey, "apps")
+            }
             StreamWindowRegistry.closeAppAndShellWindowsForHost(this, hKey)
         }
         updateStageModeUi()
@@ -456,6 +542,10 @@ internal fun LauncherActivity.setStageMode(mode: String) {
             isBusyTopology = true
             scope.launch {
                 try {
+                    val ip = h.ip.ifEmpty { lastConnectedIp }
+                    withContext(Dispatchers.IO) {
+                        Desk2XRProtocol.saveHostWorkspace(ip, h.port, tok, "apps")
+                    }
                     restoreMonitorsModeFromAppsSuspend(h, hKey, tok, lastDisplayState)
                 } catch (e: Exception) {
                     if (currentHostKey() == hKey) {
@@ -804,13 +894,14 @@ internal fun LauncherActivity.armShellAppAutoOpenWatch(
                 shellAutoOpenedTriedIds.add(winner.id)
                 val wasTargeted = wantAppId.isNotEmpty()
                 shellAutoOpenTargetAppId = ""
+                val (winW, winH) = normalizeAppWindowSrcDims(winner.width, winner.height)
                 openStreamWindow(
                     ip = ip,
                     type = "window",
                     id = winner.id,
                     label = winner.title,
-                    srcW = winner.width.coerceAtLeast(360),
-                    srcH = winner.height.coerceAtLeast(240),
+                    srcW = winW,
+                    srcH = winH,
                     isResizable = winner.resizable,
                 )
                 refreshToggleStates()
@@ -903,13 +994,14 @@ internal fun LauncherActivity.triggerPinnedTaskbarAppFromGrid(item: ShellTaskbar
             matches.firstOrNull { !it.minimized } ?: matches.firstOrNull()
         } else null
         if (existingWin != null) {
+            val (winW, winH) = normalizeAppWindowSrcDims(existingWin.width, existingWin.height)
             openStreamWindow(
                 ip = ip,
                 type = "window",
                 id = existingWin.id,
                 label = existingWin.title,
-                srcW = existingWin.width.coerceAtLeast(360),
-                srcH = existingWin.height.coerceAtLeast(240),
+                srcW = winW,
+                srcH = winH,
                 isResizable = existingWin.resizable,
             )
             refreshToggleStates()
@@ -986,13 +1078,14 @@ internal fun LauncherActivity.handleAppsModeNewWindowsAutoPop(
         if (shellAutoOpenJob?.isActive == true && shellAutoOpenHostKey == hostKey) {
             shellAutoOpenedWinId = w.id
         }
+        val (winW, winH) = normalizeAppWindowSrcDims(w.width, w.height)
         openStreamWindow(
             ip = ip,
             type = "window",
             id = w.id,
             label = w.title,
-            srcW = w.width.coerceAtLeast(360),
-            srcH = w.height.coerceAtLeast(240),
+            srcW = winW,
+            srcH = winH,
             isResizable = w.resizable,
         )
     }
@@ -1181,8 +1274,9 @@ internal fun LauncherActivity.applyAppWorkspacePreset(
             var anyResized = false
             for (spec in preset.apps) {
                 val win = matched[spec.slotKey] ?: continue
-                var appliedW = win.width.coerceAtLeast(360)
-                var appliedH = win.height.coerceAtLeast(240)
+                val initDims = normalizeAppWindowSrcDims(win.width, win.height)
+                var appliedW = initDims.first
+                var appliedH = initDims.second
                 if (spec.resizable && win.resizable &&
                     (kotlin.math.abs(win.width - spec.width) >= 16 || kotlin.math.abs(win.height - spec.height) >= 16)
                 ) {
@@ -1199,8 +1293,9 @@ internal fun LauncherActivity.applyAppWorkspacePreset(
                         }
                     }.getOrNull()
                     if (rz != null) {
-                        appliedW = rz.appliedWidth.coerceAtLeast(360)
-                        appliedH = rz.appliedHeight.coerceAtLeast(240)
+                        val appliedDims = normalizeAppWindowSrcDims(rz.appliedWidth, rz.appliedHeight)
+                        appliedW = appliedDims.first
+                        appliedH = appliedDims.second
                         anyResized = anyResized || rz.changed
                     }
                 }

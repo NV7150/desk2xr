@@ -29,6 +29,7 @@
 #include "window_tools_win.hpp"
 #include "window_anti_occlusion_win.hpp"
 #include "window_staging_win.hpp"
+#include "window_workspace_win.hpp"
 #include "shell_taskbar_win.hpp"
 #include "thumbnail.hpp"
 #include "discovery.hpp"
@@ -341,9 +342,13 @@ public:
         if (!has_lingering_client_threads()) {
             m_thumbMgr.stop();
         }
+        m_workspaceMgr.stop();
         m_displayMgr.stop();
         WindowStagingManager::instance().restore_all();
         WindowAntiOcclusionManager::instance().restore_all();
+        if (m_workspaceMgr.active_workspace() == "apps" && m_workspaceMgr.has_snapshot("monitors")) {
+            m_workspaceMgr.restore_workspace("monitors", /*minimizeUnseen=*/false, /*scheduleSettle=*/false);
+        }
     }
 
     bool run() {
@@ -908,6 +913,7 @@ private:
                         GetWindowRect(targetHwnd, &targetRect);
                     }
                 }
+                m_workspaceMgr.ensure_window_settled_before_stream(targetHwnd, &targetRect);
                 auto protectedStreamHwnds = collect_active_streamed_window_hwnds();
                 force_app_window_foreground_and_z_top(
                     targetHwnd,
@@ -4035,6 +4041,7 @@ private:
     uint16_t m_tcpPort;
     uint16_t m_udpPort;
     DisplayTopologyManager m_displayMgr;
+    WindowWorkspaceManager m_workspaceMgr;
     MdnsAdvertiser m_mdns;
     UsbBridgeWatcher m_usbBridge;
     TsBridgeSupervisor m_tsBridge;

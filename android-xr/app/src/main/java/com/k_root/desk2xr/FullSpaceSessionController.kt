@@ -298,6 +298,19 @@ object FullSpaceSessionController {
     private val panels = ConcurrentHashMap<String, PanelEntry>()
     private val followedTargets = ConcurrentHashMap<String, FollowState>()
     private val savedCustomLayouts = ConcurrentHashMap<String, SavedPanelLayout>()
+    private val savedTabFullSpaceWorkspaces = ConcurrentHashMap<String, FullSpaceTabWorkspaceSnapshot>()
+
+    data class FullSpaceTabPanelSnapshot(
+        val type: String,
+        val id: String,
+        val pose: Pose,
+        val sizeMeters: FloatSize2d,
+        val scale: Float,
+    )
+
+    data class FullSpaceTabWorkspaceSnapshot(
+        val panels: List<FullSpaceTabPanelSnapshot>,
+    )
     private val savedHomeBoundsByUri = ConcurrentHashMap<String, Pair<Int, Int>>()
     private val groupPlacements = ConcurrentHashMap<String, GroupPlacementState>()
     private val activeConfigIdByHost = ConcurrentHashMap<String, String>()
@@ -999,6 +1012,7 @@ object FullSpaceSessionController {
         lastHandTrackerReconfigureUptimeMs = 0L
         handTrackerReconfigureReason = "none"
         savedCustomLayouts.clear()
+        savedTabFullSpaceWorkspaces.clear()
         savedLauncherCustomPoseNormalized = null
         savedLauncherCustomScale = null
         synchronized(focusOrderKeys) { focusOrderKeys.clear() }
@@ -2148,6 +2162,7 @@ object FullSpaceSessionController {
         }
 
         savedCustomLayouts.clear()
+        savedTabFullSpaceWorkspaces.clear()
         savedLauncherCustomPoseNormalized = null
         savedLauncherCustomScale = null
         synchronized(focusOrderKeys) { focusOrderKeys.clear() }
@@ -2462,6 +2477,7 @@ object FullSpaceSessionController {
         activeGroupShieldGesture = null
         activeGroupSurfaceGesture = null
         savedCustomLayouts.clear()
+        savedTabFullSpaceWorkspaces.clear()
         savedLauncherCustomPoseNormalized = null
         savedLauncherCustomScale = null
         synchronized(focusOrderKeys) { focusOrderKeys.clear() }
@@ -3554,6 +3570,141 @@ object FullSpaceSessionController {
     private val activeAppPresetIdByHost = ConcurrentHashMap<String, String>()
     private val activeAppSlotKeysByHost = ConcurrentHashMap<String, Map<String, String>>()
 
+    fun captureFullSpaceTabWorkspace(hostKey: String, mode: String) {
+        if (!isFullSpaceActive || hostKey.isEmpty() || (mode != "monitors" && mode != "apps")) return
+        val wantType = if (mode == "apps") "window" else "monitor"
+        val items = ArrayList<FullSpaceTabPanelSnapshot>()
+        for (e in panels.values) {
+            if (e.spec.hostKey != hostKey || e.spec.type != wantType) continue
+            val pose = runCatching { e.entity.getPose(Space.ACTIVITY) }.getOrNull() ?: continue
+            val sz = runCatching { e.entity.size }.getOrNull() ?: continue
+            val sc = runCatching { e.entity.getScale(Space.ACTIVITY).coerceIn(MIN_LOCKED_PANEL_SCALE, MAX_LOCKED_PANEL_SCALE) }
+                .getOrDefault(e.panelScale)
+            items.add(
+                FullSpaceTabPanelSnapshot(
+                    type = e.spec.type,
+                    id = e.spec.id,
+                    pose = pose,
+                    sizeMeters = sz,
+                    scale = sc,
+                )
+            )
+        }
+        savedTabFullSpaceWorkspaces["$hostKey|$mode"] = FullSpaceTabWorkspaceSnapshot(items)
+        Log.i(TAG, "Captured Full Space tab workspace $hostKey|$mode: ${items.size} panel(s)")
+    }
+
+    fun hasSavedTabWorkspace(hostKey: String, mode: String): Boolean {
+        if (hostKey.isEmpty()) return false
+        return savedTabFullSpaceWorkspaces.containsKey("$hostKey|$mode")
+    }
+
+    fun restoreFullSpaceTabWorkspace(
+        hostKey: String,
+        mode: String,
+        host: DiscoveredHost,
+        ip: String,
+        token: String,
+        sources: SourcesResult,
+        fps: Int,
+        bitrateMbps: Int,
+        codec: String,
+    ): Int {
+        // Strictly Full Space ONLY — never auto-open panels in Home Space.
+        if (!isFullSpaceActive || hostKey.isEmpty() || (mode != "monitors" && mode != "apps")) return 0
+        val snap = savedTabFullSpaceWorkspaces["$hostKey|$mode"] ?: return 0
+        if (snap.panels.isEmpty()) return 0
+        val act = launcherRef?.get() ?: return 0
+        val density = act.resources.displayMetrics.density
+        val topoJson = if (sources.monitors.isNotEmpty()) encodeMonitorsTopologyJson(sources.monitors) else null
+        val monsById = sources.monitors.associateBy { it.id }
+        val winsById = sources.windows.associateBy { it.id }
+        val nowMs = SystemClock.uptimeMillis()
+        var restored = 0
+
+        for (item in snap.panels) {
+            val spec: FullSpaceStreamSpec = if (mode == "monitors") {
+                val mon = monsById[item.id] ?: continue
+                val uri = StreamWindowRegistry.buildUri(hostKey, "monitor", mon.id)
+                FullSpaceStreamSpec(
+                    uriStr = uri.toString(),
+                    hostKey = hostKey,
+                    ip = ip,
+                    hostId = host.hostId,
+                    hostName = host.name,
+                    isUsbWired = host.isUsbWired || ip == "127.0.0.1",
+                    port = host.port,
+                    token = token,
+                    type = "monitor",
+                    id = mon.id,
+                    label = "Monitor ${mon.id}: ${mon.name}",
+                    fps = fps,
+                    bitrate = bitrateMbps * 1_000_000,
+                    codec = codec,
+                    srcWidth = mon.width,
+                    srcHeight = mon.height,
+                    isPrimary = mon.isPrimary,
+                    showPlacementOverlay = false,
+                    overlayMonitorsJson = topoJson,
+                )
+            } else {
+                val win = winsById[item.id] ?: continue
+                val (winW, winH) = act.normalizeAppWindowSrcDims(win.width, win.height)
+                val uri = StreamWindowRegistry.buildUri(hostKey, "window", win.id)
+                FullSpaceStreamSpec(
+                    uriStr = uri.toString(),
+                    hostKey = hostKey,
+                    ip = ip,
+                    hostId = host.hostId,
+                    hostName = host.name,
+                    isUsbWired = host.isUsbWired || ip == "127.0.0.1",
+                    port = host.port,
+                    token = token,
+                    type = "window",
+                    id = win.id,
+                    label = win.title,
+                    fps = fps,
+                    bitrate = bitrateMbps * 1_000_000,
+                    codec = codec,
+                    srcWidth = winW,
+                    srcHeight = winH,
+                    isPrimary = false,
+                    showPlacementOverlay = false,
+                    overlayMonitorsJson = null,
+                    isResizable = win.resizable,
+                )
+            }
+
+            if (!panels.containsKey(spec.uriStr)) {
+                openStreamPanel(spec = spec, hostTopology = sources.monitors, deferLayout = true)
+            }
+            val e = panels[spec.uriStr] ?: continue
+            val wm = item.sizeMeters.width.coerceIn(MIN_PANEL_M_W, MAX_PANEL_M_W)
+            val hm = item.sizeMeters.height.coerceIn(MIN_PANEL_M_H, MAX_PANEL_M_H)
+            val targetScale = item.scale.coerceIn(MIN_LOCKED_PANEL_SCALE, MAX_LOCKED_PANEL_SCALE)
+            e.panelScale = targetScale
+            e.hasCustomPose = true
+            e.presetRestoredSizeAtUptimeMs = nowMs
+            e.streamSession.suppressAspectAdaptUntilMs = maxOf(e.streamSession.suppressAspectAdaptUntilMs, nowMs + 3000L)
+            savedCustomLayouts.remove(e.spec.uriStr)
+            try {
+                e.entity.size = FloatSize2d(wm, hm)
+                e.entity.setScale(targetScale, Space.ACTIVITY)
+                e.entity.setPose(item.pose, Space.ACTIVITY)
+                syncPanelCornerRadius(e.entity, density, targetScale)
+                syncReformBounds(e.movable, e.resizable, wm, hm)
+                if (isEffectivelyAspectLocked(act, e.spec)) {
+                    syncResizableLockedScaleBounds(e.resizable, wm, hm, targetScale)
+                }
+                e.chrome.updateForParentSize(wm, hm, targetScale, workspaceScale)
+                restored++
+            } catch (_: Throwable) {
+            }
+        }
+        Log.i(TAG, "Restored Full Space tab workspace $hostKey|$mode: $restored/${snap.panels.size} panel(s)")
+        return restored
+    }
+
     fun captureHostAppSpatialPoses(
         hostKey: String,
         slotKeyByWindowId: Map<String, String>,
@@ -4284,6 +4435,7 @@ object FullSpaceSessionController {
         val session = xrSession ?: return
         if (!isFullSpaceActive) return
         savedCustomLayouts.clear()
+        savedTabFullSpaceWorkspaces.clear()
         savedLauncherCustomPoseNormalized = null
         savedLauncherCustomScale = null
         synchronized(focusOrderKeys) { focusOrderKeys.clear() }

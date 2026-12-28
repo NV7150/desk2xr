@@ -80,6 +80,7 @@ Google Play クローズドベータ（`Alpha`）は **招待待ち不要でそ�
 - **App Window モード・3OS ランチャー・非表示動画維持・IME オーバーレイ（`v0.4.4`）**: Windows 統合タスクバー・macOS Dock（ポップアップ合成対応）・Ubuntu Linux Mutter `RecordWindow`（GNOME お気に入り・Wayland CSD 影クロップ対応）のアプリ一覧と起動中ウィンドウを重複排除付きアイコン一覧＋複数窓バッジ＋操作可能ホバーサムネイル（`×` で閉じる）で統合表示。VDD なし非管理者ホストの Apps タブ既定化、Full Space 比率維持ライブ・リサイズ、ジャンプリスト、GPU オーバーレイ、背面動画再生維持（動的アンチオクルージョン）、0 Mbps アイドル維持・視界外 FPS 制限・ゼロコピー借用・奇数サイズ 1:1 クロップ、通知リレー、BT キーボード奪取、セキュア ASCII ソフトキーボード、Win11 IME 候補オーバーレイ、`rcWork` クランプ、`AURA View` 配信、スタート／検索／クイック設定、および接続／復帰／ロック解除時の Apps タブ AR 専用・自動消灯復旧に対応します
 - **3OS リモート `Lock PC`・Lock/UAC タイル・切断時自動ロック（`v0.4.4`）**: 接続中の Windows / macOS / Ubuntu Linux を XR コントロールハブから即ロックでき、3OS 横断のロック画面自動表示（Apps タブの Lock/UAC タイル、macOS スリープ復帰＆ASCII キー入力対応）と、AR 専用／画面消灯中の予期せぬ切断時の自動ロックを備えます
 - **4OS 内蔵ゼロ VPN Tailscale（`v0.4.5`）**: Windows・macOS・Ubuntu Linux 各ホストおよび Android XR に、別アプリや `VpnService` 権限不要のユーザー空間内蔵 Tailscale（`tsnet`, BSD-3-Clause）を搭載。OS 側 Tailscale 稼働時は自動で譲り、暗号化入力を専用 TCP/UDP リレー経由で転送。不要パッケージ削減でバイナリを約 21〜23% 軽量化し、35 言語 UI に対応しました（[詳細ガイド](../tailscale-remote-access.md)）
+- **タブ別ウィンドウ状態保存・復元＆App Window 比率維持強化（`v0.4.6`）**: `Monitors`／`Apps` タブごとに `HWND + PID + プロセス作成時刻` の一意キーでウィンドウの位置・サイズ・最小化状態を自動保存・復元（複数ブラウザ窓も衝突なし）。タブ復帰時に未存在ウィンドウを最小化し、Full Space 限定で 3D 座標・サイズ・スケールまで自動復元（Home Space では自動オープンなし）。さらにステージング中リサイズ同期、トポロジ切替時の極端な潰れ修復、256px 未満 App Window の等比スケール対応を追加しました
 
 ## 構成例：マルチ PC 空間 KVM
 

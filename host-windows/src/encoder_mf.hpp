@@ -35,8 +35,19 @@ namespace desk2xr {
 
 inline void compute_scaled_encode_size(uint32_t srcW, uint32_t srcH, uint32_t maxEdge,
                                        uint32_t& outW, uint32_t& outH) {
-    uint32_t w = std::max<uint32_t>(256u, srcW);
-    uint32_t h = std::max<uint32_t>(256u, srcH);
+    const uint32_t rawW = std::max<uint32_t>(1u, srcW);
+    const uint32_t rawH = std::max<uint32_t>(1u, srcH);
+    double wf = static_cast<double>(rawW);
+    double hf = static_cast<double>(rawH);
+    if (rawW < 256u || rawH < 256u) {
+        const double up = std::max(256.0 / wf, 256.0 / hf);
+        const double maxUpscaledEdge = static_cast<double>(std::max<uint32_t>(4096u, std::max(rawW, rawH)));
+        const double cappedUp = std::min(up, maxUpscaledEdge / std::max(wf, hf));
+        wf = std::max(256.0, wf * cappedUp);
+        hf = std::max(256.0, hf * cappedUp);
+    }
+    uint32_t w = std::max<uint32_t>(256u, static_cast<uint32_t>(std::lround(wf)));
+    uint32_t h = std::max<uint32_t>(256u, static_cast<uint32_t>(std::lround(hf)));
     if (maxEdge >= 512u) {
         const uint32_t longEdge = std::max<uint32_t>(w, h);
         const uint32_t shortEdge = std::min<uint32_t>(w, h);

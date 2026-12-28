@@ -8,7 +8,7 @@
 
 namespace d2x {
 
-inline constexpr const char* DESK2XR_HOST_VERSION = "0.4.5";
+inline constexpr const char* DESK2XR_HOST_VERSION = "0.4.6";
 inline constexpr uint16_t DESK2XR_DEFAULT_TCP_PORT = 49152;
 inline constexpr uint16_t DESK2XR_DEFAULT_UDP_PORT = 49153;
 

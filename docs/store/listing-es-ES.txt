@@ -13,10 +13,10 @@ Conectividad (Wi-Fi, Tailscale y USB):
 - Cable USB: Puente adb reverse automático (latencia ultrabaja, funciona sin Wi-Fi y sin instalar ADB aparte).
 - Cambio fluido: Conecta o desconecta el USB sin cerrar tus ventanas abiertas.
 
-Funciones principales (v0.4.5):
+Funciones principales (v0.4.6):
 - Tailscale integrado sin VPN (4 OS): Tailscale en espacio de usuario (tsnet) opcional en Windows, macOS, Ubuntu Linux y Android XR sin app VPN ni permiso VpnService; cede al Tailscale del sistema, cero telemetría.
 - Home Space + cabina Full Space opcional: Presets de 2 niveles, movimiento 6DoF en grupo, modo seguimiento y transparencia suavizada al girar la cabeza (máx. 12,5%, espera de 1,0 s).
-- Modo App Window y lanzador 3 OS: Windows, Dock macOS (popups) y Ubuntu Linux Mutter/favoritos GNOME (recorte CSD Wayland) con deduplicación, miniaturas (×), Jump Lists, Apps por defecto sin VDD, redimensionamiento proporcional en Full Space, overlay GPU, rcWork y recuperación AR-Only/pantalla negra.
+- Modo App Window y lanzador 3 OS: Windows, Dock macOS (popups) y Ubuntu Linux Mutter/favoritos GNOME (recorte CSD Wayland) con deduplicación, miniaturas (×), guardado/restauración por pestaña (pose 3D solo en Full Space), escala proporcional <256 px, Jump Lists, Apps por defecto sin VDD, redimensionamiento proporcional en Full Space, overlay GPU, rcWork y recuperación AR-Only/pantalla negra.
 - KVM espacial 3 OS: Controla Windows, macOS, Ubuntu Linux y apps XR con un solo teclado y ratón, copiando y pegando texto, imágenes y archivos entre sistemas.
 - AV1 y HEVC 10-bit: Codificación por hardware, cambio de códec en vivo y renderizado negro puro para gafas ópticas.
 - Pantallas virtuales (MttVDD) y modo AR-Only: Hasta 4 pantallas virtuales, relación de aspecto en vivo y disposición mediante arrastrar y soltar.

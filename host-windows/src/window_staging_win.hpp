@@ -549,6 +549,51 @@ public:
         return m_saved.count(hw) > 0;
     }
 
+    void notify_window_resized(HWND hw) {
+        if (!hw || !IsWindow(hw)) return;
+        std::lock_guard<std::mutex> lk(m_mtx);
+        auto it = m_saved.find(hw);
+        if (it == m_saved.end()) return;
+        DWORD curPid = 0;
+        if (GetWindowThreadProcessId(hw, &curPid) == 0 || curPid != it->second.pid) return;
+        RECT outer{};
+        if (!GetWindowRect(hw, &outer)) return;
+        const int newW = std::max<int>(1, outer.right - outer.left);
+        const int newH = std::max<int>(1, outer.bottom - outer.top);
+        if (it->second.origW != newW || it->second.origH != newH) {
+            it->second.origW = newW;
+            it->second.origH = newH;
+            persist_reg_locked();
+            DESK2XR_LOG_INFO("[staging] Synced staged window size hwnd=0x%llx pid=%lu -> %dx%d",
+                             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hw)),
+                             static_cast<unsigned long>(curPid),
+                             newW, newH);
+        }
+    }
+
+    bool get_logical_outer_rect(HWND hw, RECT& outLogicalOuter) const {
+        if (!hw || !IsWindow(hw)) return false;
+        std::lock_guard<std::mutex> lk(m_mtx);
+        auto it = m_saved.find(hw);
+        if (it == m_saved.end()) return false;
+        DWORD curPid = 0;
+        if (GetWindowThreadProcessId(hw, &curPid) == 0 || curPid != it->second.pid) return false;
+        int curW = it->second.origW;
+        int curH = it->second.origH;
+        RECT curOuter{};
+        if (GetWindowRect(hw, &curOuter)) {
+            curW = std::max<int>(1, curOuter.right - curOuter.left);
+            curH = std::max<int>(1, curOuter.bottom - curOuter.top);
+        }
+        outLogicalOuter = RECT{
+            it->second.origLeft,
+            it->second.origTop,
+            it->second.origLeft + curW,
+            it->second.origTop + curH
+        };
+        return true;
+    }
+
     void reconcile(
         const std::vector<StagingWindowInput>& rawInputs,
         bool hasStagingMonitor,
