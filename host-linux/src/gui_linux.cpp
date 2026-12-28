@@ -1,6 +1,7 @@
 #include "gui_linux.hpp"
 #include "config.hpp"
 #include "http_server.hpp"
+#include "tsbridge_linux.hpp"
 #include "updater.hpp"
 #ifdef HAVE_QRENCODE
 #include <qrencode.h>
@@ -73,26 +74,28 @@ int runLinuxCompanionUi(uint16_t port) {
     }
 
     auto snap = ConfigStore::shared().snapshot();
-    auto ips = getLocalIPv4Addresses();
+    auto ips = mergeEffectiveHostIps(getLocalIPv4Addresses(), TsBridgeSupervisor::shared().activeTailscaleIp());
     std::string primaryIp = ips.empty() ? "127.0.0.1" : ips.front();
     std::string qrUrl = makePairingQrUrl(activePort);
     int qrSize = 0;
     std::string qrBits = buildQrBits(qrUrl, qrSize);
     auto upd = HostUpdater::shared().snapshot();
+    auto tsStat = TsBridgeSupervisor::shared().snapshot();
     const char* langEnv = std::getenv("LANG");
     bool isJa = (langEnv && std::string(langEnv).rfind("ja", 0) == 0);
 
     std::string py = R"PY(
-import os, sys, json, subprocess
+import os, sys, json, subprocess, urllib.request
 import gi
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gtk, Gdk
 
-host_name, addr, pin, ver, qr_size_s, qr_bits, is_ja_s, log_path, upd_avail_s, upd_ver, upd_manual_s, upd_url, exe_path = sys.argv[1:14]
+host_name, addr, pin, ver, qr_size_s, qr_bits, is_ja_s, log_path, upd_avail_s, upd_ver, upd_manual_s, upd_url, exe_path, ts_enabled_s, ts_mode, ts_state, ts_ip, api_port_s, api_tok = sys.argv[1:20]
 qr_size = int(qr_size_s)
 is_ja = (is_ja_s == '1')
 upd_avail = (upd_avail_s == '1')
 upd_manual = (upd_manual_s == '1')
+ts_enabled = (ts_enabled_s == '1')
 
 CSS = b"""
 window { background-color: #161920; color: #F0F3F8; }
@@ -193,6 +196,69 @@ def on_activate(app):
     auto_chk.set_halign(Gtk.Align.CENTER)
     box.append(auto_chk)
 
+    auto_chk.set_halign(Gtk.Align.CENTER)
+    box.append(auto_chk)
+
+    ts_sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+    box.append(ts_sep)
+
+    def post_ts(payload):
+        if not api_tok:
+            return None
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{api_port_s}/api/tailscale/config",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_tok}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=14) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return None
+
+    if ts_mode == "os_tailscale":
+        ts_lbl_txt = f"Tailscale: OS ({ts_ip})"
+    elif ts_state == "Running" and ts_ip:
+        ts_lbl_txt = f"Tailscale: {ts_ip}"
+    elif ts_state == "NeedsLogin":
+        ts_lbl_txt = tr("Tailscale: Sign-in required", "Tailscale: ログインが必要")
+    elif ts_enabled:
+        ts_lbl_txt = f"Tailscale: {ts_state}"
+    else:
+        ts_lbl_txt = tr("Tailscale: Off", "Tailscale: オフ")
+    ts_lbl = Gtk.Label(label=ts_lbl_txt)
+    ts_lbl.add_css_class("sub")
+    box.append(ts_lbl)
+
+    ts_chk = Gtk.CheckButton(label=tr("Enable Built-in Tailscale", "内蔵 Tailscale を有効化"))
+    ts_chk.set_active(ts_enabled)
+    ts_chk.set_sensitive(ts_mode != "os_tailscale")
+    ts_chk.set_halign(Gtk.Align.CENTER)
+    def on_ts_toggle(btn):
+        res = post_ts({"enabled": bool(btn.get_active())})
+        if res:
+            st = res.get("backend_state", "")
+            ip = res.get("tailscale_ip", "")
+            if st == "Running" and ip:
+                ts_lbl.set_label(f"Tailscale: {ip}")
+            elif res.get("enabled"):
+                ts_lbl.set_label(f"Tailscale: {st}")
+            else:
+                ts_lbl.set_label(tr("Tailscale: Off", "Tailscale: オフ"))
+    ts_chk.connect("toggled", on_ts_toggle)
+    box.append(ts_chk)
+
+    if ts_mode != "os_tailscale":
+        ts_login_btn = Gtk.Button(label=tr("Sign in to Tailscale...", "Tailscale にログイン..."))
+        def on_ts_login(_b):
+            ts_chk.set_active(True)
+            res = post_ts({"enabled": True, "action": "login"})
+            if res and res.get("auth_url"):
+                subprocess.Popen(["xdg-open", res["auth_url"]])
+        ts_login_btn.connect("clicked", on_ts_login)
+        box.append(ts_login_btn)
+
     if upd_avail:
         lbl_txt = (tr(f"Open Release (v{upd_ver})", f"リリースを開く (v{upd_ver})")
                    if upd_manual else
@@ -223,6 +289,9 @@ app.run(None)
     std::string updAvailStr = upd.updateAvailable ? "1" : "0";
     std::string updManualStr = upd.manualUpdateRequired ? "1" : "0";
     std::string exeStr = selfExePath();
+    std::string tsEnabledStr = tsStat.enabled ? "1" : "0";
+    std::string apiPortStr = std::to_string(activePort);
+    std::string apiTok = snap.config.paired_tokens.empty() ? "" : snap.config.paired_tokens.back();
 
     pid_t pid = ::fork();
     if (pid == 0) {
@@ -240,6 +309,12 @@ app.run(None)
                updManualStr.c_str(),
                upd.releaseUrl.c_str(),
                exeStr.c_str(),
+               tsEnabledStr.c_str(),
+               tsStat.mode.c_str(),
+               tsStat.backend_state.c_str(),
+               tsStat.tailscale_ip.c_str(),
+               apiPortStr.c_str(),
+               apiTok.c_str(),
                static_cast<char*>(nullptr));
         _exit(127);
     }

@@ -74,6 +74,7 @@ Google Play 封闭测试（`Alpha`）为**自助即时加入**，无需等待开
 - **可选 Full Space 空间座舱（`v0.4.2`）**：默认保持 Home Space 并存体验，按需切换至平滑转头透视（最大 12.5%、1.0 秒保持）、自定义副手掌心手势栏、Spatial Pose v2、恢复时手势追踪自动重连、XR 预设菜单、双层布局预设、6DoF 整体移动、跟随模式与焦点联动 PC 标签切换
 - **App Window 模式、三系统启动器、防遮挡与 IME 候选叠加（`v0.4.4`）**：统一汇集 Windows 任务栏、macOS Dock（支持弹窗合成）、Ubuntu Linux Mutter `RecordWindow`（GNOME 收藏与 Wayland CSD 阴影裁剪）的固定应用与运行中窗口，支持去重匹配、多窗口角标、可关闭缩略图、无 VDD 非管理员主机默认进入 Apps 页、Full Space 等比实时缩放、跳转列表、GPU 叠加层、防遮挡保持后台视频播放、0 Mbps 保活、视野外限帧、零拷贝与奇数尺寸 1:1 裁剪、通知中继、蓝牙键盘抓取、安全 ASCII 软键盘、Win11 IME 叠加、`rcWork` 限制及重连/解锁后 AR 专属与自动熄屏恢复
 - **三系统远程锁屏、Lock/UAC 磁贴与自动锁屏（`v0.4.4`）**：可从 XR 面板锁定 Windows / macOS / Ubuntu Linux，支持三系统锁屏自动打开（含 Apps 页 Lock/UAC 磁贴、macOS 锁屏唤醒与 ASCII 按键输入）及意外断线自动锁屏
+- **四平台内置免 VPN Tailscale（`v0.4.5`）**：在 Windows、macOS、Ubuntu Linux 主机与 Android XR 上内置用户态 Tailscale（`tsnet`, BSD-3-Clause），无需单独安装 VPN 应用或申请 `VpnService` 权限；系统级 Tailscale 运行时自动让路，二进制体积精简约 21–23%，并提供全部 35 种语言 UI（[指南](../tailscale-remote-access.md)）
 
 ## 部署示例：多 PC 空间 KVM
 

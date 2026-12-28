@@ -1,6 +1,7 @@
 #include "self_test.hpp"
 #include "clipboard_sync.hpp"
 #include "config.hpp"
+#include "tsbridge_linux.hpp"
 #include "fmp4_muxer.hpp"
 #include "gamepad_uinput.hpp"
 #include "input_crypto.hpp"
@@ -915,6 +916,28 @@ int runE2eTest() {
         }
         std::printf("PASS [app_window]: ShellBridge JSON parser, favorites(%zu), VideoCrop+CSD clamping, sourcesJson dock_stream_available=false, and secure_desktop_active verified\n",
                     favs.size());
+    }
+
+    // Built-in Tailscale bridge helpers verification
+    {
+        std::string verifiedPeer;
+        bool tsOk =
+            TsBridgeSupervisor::sanitizeHostname("My Linux Box") == "desk2xr-my-linux-box" &&
+            isTailscaleCgnatIp("100.64.0.1") &&
+            isTailscaleCgnatIp("100.127.255.254") &&
+            !isTailscaleCgnatIp("100.63.255.254") &&
+            !isTailscaleCgnatIp("192.0.2.10") &&
+            TsBridgeSupervisor::verifyBridgeHeadersStatic("0123456789abcdef", "0123456789abcdef", "100.64.0.20", verifiedPeer) &&
+            verifiedPeer == "100.64.0.20" &&
+            !TsBridgeSupervisor::verifyBridgeHeadersStatic("0123456789abcdef", "wrongsecret00000", "100.64.0.20", verifiedPeer) &&
+            !TsBridgeSupervisor::verifyBridgeHeadersStatic("0123456789abcdef", "0123456789abcdef", "192.0.2.5", verifiedPeer);
+        auto qrMerged = pickPairingQrIps(mergeEffectiveHostIps({"192.0.2.10", "198.51.100.10", "10.0.0.2"}, "100.64.0.10"));
+        bool hasTs = std::find(qrMerged.begin(), qrMerged.end(), "100.64.0.10") != qrMerged.end();
+        if (!tsOk || !hasTs || qrMerged.size() > 3) {
+            std::fprintf(stderr, "FAIL [tsbridge]: helper validation failed\n");
+            return 1;
+        }
+        std::printf("PASS [tsbridge] hostname sanitize, CGNAT, header verify, PairingQrIps\n");
     }
     return 0;
 }

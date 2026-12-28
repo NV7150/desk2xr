@@ -154,6 +154,58 @@ inline bool is_tailscale_cgnat_ip(const std::string& ip) {
     return (hostOrder & 0xFFC00000u) == 0x64400000u;
 }
 
+inline bool is_os_tailscale_adapter(const IP_ADAPTER_ADDRESSES* aa) {
+    if (!aa) return false;
+    return contains_icase_w(aa->Description, L"tailscale") ||
+           contains_icase_w(aa->FriendlyName, L"tailscale");
+}
+
+inline std::vector<std::string> get_os_tailscale_ipv4_addresses() {
+    std::vector<std::string> ips;
+    ULONG bufLen = 16384;
+    std::vector<uint8_t> buf(bufLen);
+    auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen);
+    if (rc == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(bufLen);
+        addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        rc = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen);
+    }
+    if (rc != NO_ERROR) return ips;
+
+    for (auto* aa = addrs; aa != nullptr; aa = aa->Next) {
+        if (aa->OperStatus != IfOperStatusUp) continue;
+        if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        if (!is_os_tailscale_adapter(aa)) continue;
+        for (auto* ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+            auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
+            char ipBuf[INET_ADDRSTRLEN]{};
+            if (!inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) continue;
+            std::string ip(ipBuf);
+            if (!is_tailscale_cgnat_ip(ip)) continue;
+            if (std::find(ips.begin(), ips.end(), ip) == ips.end()) {
+                ips.push_back(std::move(ip));
+            }
+        }
+    }
+    return ips;
+}
+
+inline std::vector<std::string> merge_effective_host_ips(
+    const std::vector<std::string>& localIps,
+    const std::string& activeTsIp
+) {
+    std::vector<std::string> out = localIps;
+    if (!activeTsIp.empty() && is_tailscale_cgnat_ip(activeTsIp)) {
+        if (std::find(out.begin(), out.end(), activeTsIp) == out.end()) {
+            out.push_back(activeTsIp);
+        }
+    }
+    return out;
+}
+
 inline std::vector<std::string> pick_pairing_qr_ips(const std::vector<std::string>& effectiveIps) {
     std::vector<std::string> picked;
     std::string topLan;

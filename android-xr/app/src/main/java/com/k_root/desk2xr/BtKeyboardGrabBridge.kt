@@ -123,7 +123,7 @@ object BtKeyboardGrabBridge {
     ): Boolean {
         return try {
             val url = URL("http://$ip:$port/api/adb/bt_grab")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
                 requestMethod = "POST"
                 connectTimeout = 1800
                 readTimeout = 2500

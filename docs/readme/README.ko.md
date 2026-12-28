@@ -76,6 +76,7 @@ Google Play 비공개 베타(`Alpha`)는 **수동 초대 대기 없이 바로 �
 - **선택형 Full Space 공간 콕핏 (`v0.4.2`)**: 기본 Home Space 공존 모드를 유지하면서, 부드러운 고개 돌림 투과(최대 12.5%, 1.0초 유지)·사용자 지정 보조 손바닥 제스처 바·Spatial Pose v2·핸드 트래킹 자동 복구·XR 프리셋 메뉴·2계층 프리셋·6DoF 그룹 이동·추종 모드·포커스 연동 PC 탭 전환 지원
 - **App Window 모드·3OS 런처·안티 오클루전·IME 오버레이 (`v0.4.4`)**: Windows 작업 표시줄·macOS Dock(팝업 합성)·Ubuntu Linux Mutter `RecordWindow`(GNOME 즐겨찾기·Wayland CSD 크롭)의 앱과 실행 중인 창을 중복 제거된 아이콘 그리드·다중 창 배지·호버 썸네일(`×` 닫기)로 통합 표시. VDD 없는 비관리자 호스트의 Apps 탭 기본값, Full Space 비율 유지 리사이즈, 점프 목록, GPU 팝업 오버레이, 가려진 브라우저 영상 재생 유지, 0 Mbps 유휴·시야 밖 FPS 제한·제로카피·홀수 크기 1:1 크롭, 알림 릴레이, BT 키보드 그랩, 보안 ASCII 소프트 키보드, Win11 IME 후보 오버레이, `rcWork` 제한, 시작/검색/빠른 설정 및 재연결/잠금 해제 시 AR 전용·자동 소등 복구 지원
 - **3OS 원격 `Lock PC`·Lock/UAC 타일·자동 잠금 (`v0.4.4`)**: XR 허브에서 Windows·macOS·Ubuntu Linux를 즉시 잠그고 3OS 잠금 화면 자동 열기(Apps 탭 Lock/UAC 타일, macOS 화면 깨우기 및 ASCII 입력)와 끊김 시 자동 잠금을 지원합니다
+- **4OS 내장 제로-VPN Tailscale (`v0.4.5`)**: Windows·macOS·Ubuntu Linux 호스트 및 Android XR에 별도 앱이나 `VpnService` 권한이 필요 없는 사용자 공간 내장 Tailscale(`tsnet`, BSD-3-Clause)을 탑재. OS Tailscale 실행 시 자동 양보, 전용 TCP/UDP 릴레이 암호화 입력, 바이너리 약 21~23% 경량화 및 35개 언어 UI 지원 ([가이드](../tailscale-remote-access.md))
 
 ## 구성 예시: 멀티 PC 공간 KVM
 

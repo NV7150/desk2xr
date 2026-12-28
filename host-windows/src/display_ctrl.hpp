@@ -124,6 +124,32 @@ struct DisplayStreamHealthSnapshot {
     bool secure_control_operational = false;
 };
 
+inline bool is_stream_healthy_for_display_safety(
+    int64_t nowMs,
+    int64_t lastRealVideoSentMs,
+    int64_t lastIdleKeepaliveSentMs,
+    bool useProtoV2,
+    int64_t lastClientAckMs,
+    int64_t msSinceClientActivity
+) noexcept {
+    if (lastRealVideoSentMs <= 0) return false;
+    const bool realFrameFresh = (nowMs - lastRealVideoSentMs) <= 2500;
+    const bool idleKeepaliveFresh =
+        (lastIdleKeepaliveSentMs > 0) &&
+        (lastIdleKeepaliveSentMs >= lastRealVideoSentMs) &&
+        ((nowMs - lastIdleKeepaliveSentMs) <= 2500);
+    if (!realFrameFresh && !idleKeepaliveFresh) return false;
+    if (!useProtoV2) return true;
+    if (lastClientAckMs <= 0) return false;
+    if ((nowMs - lastClientAckMs) <= 3000) return true;
+    // Backwards-compatibility with pre-idle-ACK v2 clients (e.g. v0.4.4):
+    // allow an intentionally idle stream whose prior frames were ACKed while /api/ping is alive.
+    return idleKeepaliveFresh &&
+           !realFrameFresh &&
+           (lastClientAckMs >= (lastRealVideoSentMs - 1000)) &&
+           (msSinceClientActivity >= 0 && msSinceClientActivity <= 7500);
+}
+
 struct DisplayVisibilitySafetyEvaluator {
     static constexpr int64_t kInitialConnectGraceMs       = 18000;
     static constexpr int64_t kTopologyTransitionGraceMs   = 12000;

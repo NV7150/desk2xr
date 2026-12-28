@@ -32,6 +32,7 @@
 #include "shell_taskbar_win.hpp"
 #include "thumbnail.hpp"
 #include "discovery.hpp"
+#include "tsbridge_win.hpp"
 #include "usb_bridge.hpp"
 #include "qos_win.hpp"
 #include "updater_win.hpp"
@@ -59,6 +60,7 @@ class Desk2XRHostServer {
 public:
     Desk2XRHostServer(HostConfig cfg, std::string exeDir, uint16_t tcpPort = 49152, uint16_t udpPort = 49153)
         : m_cfg(std::move(cfg)),
+          m_dataDir(exeDir),
           m_oneTimeKey(random_hex(6)),
           m_tcpPort(tcpPort),
           m_udpPort(udpPort),
@@ -229,13 +231,50 @@ public:
         return m_oneTimeKey;
     }
 
+    std::vector<std::string> get_effective_ipv4_addresses() {
+        return merge_effective_host_ips(get_local_ipv4_addresses(), m_tsBridge.active_tailscale_ip());
+    }
+
+    TsBridgeStatus tailscale_status() {
+        return m_tsBridge.snapshot();
+    }
+
+    bool tailscale_enabled() {
+        std::lock_guard<std::mutex> lock(m_cfgMutex);
+        return m_cfg.tailscale_enabled;
+    }
+
+    void set_tailscale_enabled(bool enabled) {
+        {
+            std::lock_guard<std::mutex> lock(m_cfgMutex);
+            m_cfg.tailscale_enabled = enabled;
+            save_host_config(m_cfg);
+        }
+        m_tsBridge.set_enabled(enabled);
+    }
+
+    bool trigger_tailscale_login(std::string& outAuthUrl, std::string& outErr) {
+        {
+            std::lock_guard<std::mutex> lock(m_cfgMutex);
+            if (!m_cfg.tailscale_enabled) {
+                m_cfg.tailscale_enabled = true;
+                save_host_config(m_cfg);
+            }
+        }
+        return m_tsBridge.trigger_login(outAuthUrl, outErr);
+    }
+
+    bool trigger_tailscale_logout(std::string& outErr) {
+        return m_tsBridge.trigger_logout(outErr);
+    }
+
     std::string build_pairing_qr_uri() {
         std::string otk;
         {
             std::lock_guard<std::mutex> lock(m_cfgMutex);
             otk = m_oneTimeKey;
         }
-        auto addrs = pick_pairing_qr_ips(get_local_ipv4_addresses());
+        auto addrs = pick_pairing_qr_ips(get_effective_ipv4_addresses());
         std::string ipCsv;
         for (size_t i = 0; i < addrs.size(); ++i) {
             if (i > 0) ipCsv.push_back(',');
@@ -290,6 +329,7 @@ public:
         stop_bt_evdev_grab();
         ScreenToolsManager::instance().stop();
         HostUpdater::instance().stop();
+        m_tsBridge.stop();
         m_usbBridge.stop();
         m_mdns.stop();
         {
@@ -356,6 +396,7 @@ public:
 
         m_mdns.start(m_cfg.server_name, m_cfg.host_id, m_tcpPort);
         m_usbBridge.start(m_tcpPort);
+        m_tsBridge.start(m_dataDir, m_cfg.server_name, m_tcpPort, m_udpPort, m_cfg.tailscale_enabled);
         m_udpThread = std::thread(&Desk2XRHostServer::udp_discovery_loop, this);
 
         auto localAddrs = get_local_ipv4_addresses();
@@ -505,6 +546,15 @@ private:
         std::string headerBlock = req.substr(0, headerEnd);
         std::string preBody = req.substr(headerEnd + 4);
 
+        if (clientIp == "127.0.0.1") {
+            std::string tsSecret = extract_header_value(headerBlock, "x-desk2xr-tsbridge-secret");
+            std::string tsPeer = extract_header_value(headerBlock, "x-desk2xr-tsbridge-peer");
+            std::string verifiedPeer;
+            if (!tsSecret.empty() && m_tsBridge.verify_bridge_headers(tsSecret, tsPeer, verifiedPeer)) {
+                clientIp = verifiedPeer;
+            }
+        }
+
         size_t firstLineEnd = headerBlock.find("\r\n");
         std::string firstLine = (firstLineEnd == std::string::npos) ? headerBlock : headerBlock.substr(0, firstLineEnd);
         std::istringstream lineIss(firstLine);
@@ -543,7 +593,7 @@ private:
         };
 
         if (method == "GET" && path == "/api/info") {
-            auto addrs = get_local_ipv4_addresses();
+            auto addrs = get_effective_ipv4_addresses();
             bool usbWired = is_client_wired_usb(clientIp);
             auto upd = HostUpdater::instance().snapshot();
             std::ostringstream oss;
@@ -614,7 +664,7 @@ private:
                 m_lastPairedDevice = devName.empty() ? "Android XR" : devName;
                 onPairedCb = m_onPairedCallback;
 
-                auto addrs = get_local_ipv4_addresses();
+                auto addrs = get_effective_ipv4_addresses();
                 bool usbWired = is_client_wired_usb(clientIp);
                 bool vdd = m_displayMgr.is_vdd_available();
                 std::string codec = m_recommendedCodec.empty() ? detect_recommended_codec() : m_recommendedCodec;
@@ -1442,10 +1492,12 @@ private:
                 plain.size() == sizeof(D2xFeedbackPayload)) {
                 D2xFeedbackPayload fb{};
                 std::memcpy(&fb, plain.data(), sizeof(fb));
-                if (fb.rx_frames_delta > 0) {
+                if (is_feedback_liveness_ack(fb)) {
                     udpTarget->lastClientFrameAckMs.store(now_steady_ms(), std::memory_order_relaxed);
                 }
-                abr->on_client_feedback(fb);
+                if (fb.rx_frames_delta > 0u) {
+                    abr->on_client_feedback(fb);
+                }
             } else if (chan == D2X_CHAN_DECK &&
                        plain.size() == sizeof(D2xDeckPayload)) {
                 if (isNonSecureStreamInputBlockedByLock()) {
@@ -1949,17 +2001,26 @@ private:
         uint64_t h2cGamepadSeq = 1;
         uint64_t h2cControlSeq = 1;
         auto sendIdleKeepalivePacket = [&]() -> bool {
+            bool ok = false;
             if (useProtoV2 && tcpH2C.is_ready()) {
                 if (auto* ctrlCh = tcpH2C.channel(D2X_CHAN_CONTROL)) {
                     uint8_t zero = 0u;
                     std::vector<uint8_t> kaFrame;
                     if (ctrlCh->encrypt_kde2(D2X_TYPE_CTRL_IDLE_KEEPALIVE, 0, h2cControlSeq++,
                                              &zero, 1u, kaFrame)) {
-                        return send_all(s, kaFrame.data(), kaFrame.size());
+                        ok = send_all(s, kaFrame.data(), kaFrame.size());
+                        if (ok && udpTarget->lastVideoFrameSentMs.load(std::memory_order_relaxed) > 0) {
+                            udpTarget->lastIdleKeepaliveSentMs.store(now_steady_ms(), std::memory_order_relaxed);
+                        }
+                        return ok;
                     }
                 }
             }
-            return sendVideoPacket(KDV_FLAG_IDLE_KEEPALIVE, 0, 0, 0, nullptr, 0, 0);
+            ok = sendVideoPacket(KDV_FLAG_IDLE_KEEPALIVE, 0, 0, 0, nullptr, 0, 0);
+            if (ok && udpTarget->lastVideoFrameSentMs.load(std::memory_order_relaxed) > 0) {
+                udpTarget->lastIdleKeepaliveSentMs.store(now_steady_ms(), std::memory_order_relaxed);
+            }
+            return ok;
         };
         bool hasSentSecureCtrl = false;
         bool lastSentSecureCtrl = false;
@@ -3067,9 +3128,12 @@ private:
                                (seqAdvanced && ((vsyncNativeRate && !fpsCappedBelowTarget && !systrayIdleCheckMode) || (now - lastEncode) >= effMinInterval)) ||
                                (cursorChanged && (now - lastEncode) >= effMinInterval) ||
                                cursorLockChanged;
+            const uint32_t idlePolishBr = (useProtoV2 && udpTarget->lastClientFrameAckMs.load(std::memory_order_relaxed) == 0)
+                ? 0u
+                : effectiveBitrate;
             StillnessPolishController::IdleAction idleAct =
                 (!needInitialBurst && !hasNewFrame)
-                    ? idlePolish.evaluate_idle(now, abr->current_tier(), enc.is_nvenc(), effectiveBitrate)
+                    ? idlePolish.evaluate_idle(now, abr->current_tier(), enc.is_nvenc(), idlePolishBr)
                     : StillnessPolishController::IdleAction::Wait;
             if (idleAct == StillnessPolishController::IdleAction::SendKeepalive) {
                 if (!sendIdleKeepalivePacket()) {
@@ -3376,7 +3440,10 @@ private:
                     !cursorChanged && !cursorLockChanged && !systrayPixelsChanged) {
                     lastSeq = seq;
                     lastEncode = now;
-                    if (idlePolish.evaluate_idle(now, abr->current_tier(), enc.is_nvenc(), effectiveBitrate) ==
+                    const uint32_t idlePolishBr = (useProtoV2 && udpTarget->lastClientFrameAckMs.load(std::memory_order_relaxed) == 0)
+                        ? 0u
+                        : effectiveBitrate;
+                    if (idlePolish.evaluate_idle(now, abr->current_tier(), enc.is_nvenc(), idlePolishBr) ==
                         StillnessPolishController::IdleAction::SendKeepalive) {
                         if (!sendIdleKeepalivePacket()) {
                             sessionAlive.store(false);
@@ -3726,19 +3793,23 @@ private:
             if (st.udpTarget->isWindowStream.load(std::memory_order_relaxed) ||
                 st.udpTarget->isShellTaskbarStream.load(std::memory_order_relaxed)) {
                 const int64_t lastSent = st.udpTarget->lastVideoFrameSentMs.load(std::memory_order_relaxed);
-                if (lastSent <= 0 || (nowMs - lastSent) > 2500) continue;
-                if (st.udpTarget->useProtoV2.load(std::memory_order_relaxed)) {
-                    const int64_t lastAck = st.udpTarget->lastClientFrameAckMs.load(std::memory_order_relaxed);
-                    if (lastAck <= 0 || (nowMs - lastAck) > 3000) continue;
+                const int64_t lastKa = st.udpTarget->lastIdleKeepaliveSentMs.load(std::memory_order_relaxed);
+                const bool isV2 = st.udpTarget->useProtoV2.load(std::memory_order_relaxed);
+                const int64_t lastAck = st.udpTarget->lastClientFrameAckMs.load(std::memory_order_relaxed);
+                if (!is_stream_healthy_for_display_safety(
+                        nowMs, lastSent, lastKa, isV2, lastAck, snap.ms_since_client_activity)) {
+                    continue;
                 }
                 snap.healthy_app_or_shell_streams++;
                 continue;
             }
             const int64_t lastSent = st.udpTarget->lastVideoFrameSentMs.load(std::memory_order_relaxed);
-            if (lastSent <= 0 || (nowMs - lastSent) > 2500) continue;
-            if (st.udpTarget->useProtoV2.load(std::memory_order_relaxed)) {
-                const int64_t lastAck = st.udpTarget->lastClientFrameAckMs.load(std::memory_order_relaxed);
-                if (lastAck <= 0 || (nowMs - lastAck) > 3000) continue;
+            const int64_t lastKa = st.udpTarget->lastIdleKeepaliveSentMs.load(std::memory_order_relaxed);
+            const bool isV2 = st.udpTarget->useProtoV2.load(std::memory_order_relaxed);
+            const int64_t lastAck = st.udpTarget->lastClientFrameAckMs.load(std::memory_order_relaxed);
+            if (!is_stream_healthy_for_display_safety(
+                    nowMs, lastSent, lastKa, isV2, lastAck, snap.ms_since_client_activity)) {
+                continue;
             }
             snap.healthy_monitor_streams++;
             const int64_t lastSecSent = st.udpTarget->lastSecureFrameSentMs.load(std::memory_order_relaxed);
@@ -3797,6 +3868,7 @@ private:
         std::atomic<bool> isShellTaskbarStream{ false };
         std::atomic<bool> useProtoV2{ false };
         std::atomic<int64_t> lastVideoFrameSentMs{ 0 };
+        std::atomic<int64_t> lastIdleKeepaliveSentMs{ 0 };
         std::atomic<int64_t> lastSecureFrameSentMs{ 0 };
         std::atomic<int64_t> lastClientFrameAckMs{ 0 };
         bool encEnabled = false;
@@ -3965,6 +4037,7 @@ private:
     DisplayTopologyManager m_displayMgr;
     MdnsAdvertiser m_mdns;
     UsbBridgeWatcher m_usbBridge;
+    TsBridgeSupervisor m_tsBridge;
     WgcThumbnailManager m_thumbMgr;
     TouchInjector m_touchInjector;
     DeckModifierController m_deckCtrl;
@@ -4036,6 +4109,7 @@ private:
     }
 
     std::mutex m_diagCacheMutex;
+    std::string m_dataDir;
     std::string m_recommendedCodec;
     HostSetupDiagnostics m_diagCache;
     std::string m_diagCacheReqVdd;

@@ -44,6 +44,9 @@ constexpr UINT ID_TRAY_ALLOW_LOCK   = 1010;
 constexpr UINT ID_TRAY_RELAY_NOTIF  = 1013;
 constexpr UINT ID_TRAY_SHOW_XRVIEW  = 1011;
 constexpr UINT ID_TRAY_STOP_XRVIEW  = 1012;
+constexpr UINT ID_TRAY_TS_TOGGLE    = 1014;
+constexpr UINT ID_TRAY_TS_LOGIN     = 1015;
+constexpr UINT ID_TRAY_TS_LOGOUT    = 1016;
 
 constexpr UINT ID_BTN_REGEN_QR      = 2001;
 constexpr UINT ID_BTN_QR_BRIGHT     = 2006;
@@ -222,6 +225,19 @@ inline bool install_host_to_local_appdata(bool registerFirewallWithUac, std::wst
                     CopyFileW(srcF.c_str(), (adbDstDir + L"\\" + fn).c_str(), FALSE);
                 }
             }
+        }
+        std::wstring tsSrc1 = curDir + L"\\tsbridge\\desk2xr-tsbridge.exe";
+        std::wstring tsSrc2 = curDir + L"\\..\\build\\tsbridge\\desk2xr-tsbridge.exe";
+        std::wstring tsSrc;
+        if (GetFileAttributesW(tsSrc1.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            tsSrc = tsSrc1;
+        } else if (GetFileAttributesW(tsSrc2.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            tsSrc = tsSrc2;
+        }
+        if (!tsSrc.empty()) {
+            std::wstring tsDstDir = instDir + L"\\tsbridge";
+            CreateDirectoryW(tsDstDir.c_str(), nullptr);
+            CopyFileW(tsSrc.c_str(), (tsDstDir + L"\\desk2xr-tsbridge.exe").c_str(), FALSE);
         }
     }
 
@@ -499,6 +515,28 @@ private:
             : L"Forward PC Notifications to XR";
         AppendMenuW(menu, MF_STRING | (m_srv.relay_notifications() ? MF_CHECKED : 0),
                     ID_TRAY_RELAY_NOTIF, relayNotifLbl.c_str());
+        {
+            auto ts = m_srv.tailscale_status();
+            std::wstring tsLbl;
+            if (ts.mode == "os_tailscale" && !ts.tailscale_ip.empty()) {
+                tsLbl = (isJa ? L"Tailscale: OS\u63A5\u7D9A\u4E2D (" : L"Tailscale: OS Connected (")
+                    + utf8_to_wide(ts.tailscale_ip) + L")";
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, tsLbl.c_str());
+            } else {
+                tsLbl = isJa ? L"Tailscale \u30EA\u30E2\u30FC\u30C8\u63A5\u7D9A (\u5185\u8535)" : L"Tailscale Remote Access (Built-in)";
+                if (ts.enabled && ts.backend_state == "Running" && !ts.tailscale_ip.empty()) {
+                    tsLbl += L" [" + utf8_to_wide(ts.tailscale_ip) + L"]";
+                }
+                AppendMenuW(menu, MF_STRING | (ts.enabled ? MF_CHECKED : 0), ID_TRAY_TS_TOGGLE, tsLbl.c_str());
+                if (ts.enabled && ts.backend_state == "NeedsLogin") {
+                    AppendMenuW(menu, MF_STRING, ID_TRAY_TS_LOGIN,
+                                isJa ? L"Tailscale \u306B\u30ED\u30B0\u30A4\u30F3..." : L"Sign in to Tailscale...");
+                } else if (ts.enabled && ts.backend_state == "Running") {
+                    AppendMenuW(menu, MF_STRING, ID_TRAY_TS_LOGOUT,
+                                isJa ? L"Tailscale \u304B\u3089\u30ED\u30B0\u30A2\u30A6\u30C8" : L"Sign out of Tailscale");
+                }
+            }
+        }
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(langSub), s.trayLanguage);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, s.trayExit);
@@ -1113,6 +1151,34 @@ private:
             }
             case ID_TRAY_RELAY_NOTIF: {
                 m_srv.set_relay_notifications(!m_srv.relay_notifications());
+                break;
+            }
+            case ID_TRAY_TS_TOGGLE: {
+                bool next = !m_srv.tailscale_enabled();
+                m_srv.set_tailscale_enabled(next);
+                bool isJa = (active_lang() == "ja");
+                m_toastMsg = next
+                    ? (isJa ? L"Tailscale \u30EA\u30E2\u30FC\u30C8\u63A5\u7D9A\u3092\u6709\u52B9\u5316\u3057\u307E\u3057\u305F" : L"Built-in Tailscale enabled")
+                    : (isJa ? L"Tailscale \u30EA\u30E2\u30FC\u30C8\u63A5\u7D9A\u3092\u7121\u52B9\u5316\u3057\u307E\u3057\u305F" : L"Built-in Tailscale disabled");
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+                break;
+            }
+            case ID_TRAY_TS_LOGIN: {
+                HWND hw = m_hwnd;
+                std::thread([this, hw]() {
+                    std::string authUrl, err;
+                    if (m_srv.trigger_tailscale_login(authUrl, err) && !authUrl.empty()) {
+                        std::wstring urlW = utf8_to_wide(authUrl);
+                        ShellExecuteW(hw, L"open", urlW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    }
+                }).detach();
+                break;
+            }
+            case ID_TRAY_TS_LOGOUT: {
+                std::thread([this]() {
+                    std::string err;
+                    m_srv.trigger_tailscale_logout(err);
+                }).detach();
                 break;
             }
             case ID_TRAY_EXIT:

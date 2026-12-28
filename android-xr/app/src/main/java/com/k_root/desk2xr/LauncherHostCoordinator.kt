@@ -157,6 +157,7 @@ internal fun LauncherActivity.syncDiscoveredAddressesToSavedHosts(found: List<Di
 internal fun LauncherActivity.refreshOnlineHostsQuietly(
     includeSubnetSweep: Boolean = false,
     unicastSavedOnly: Boolean = false,
+    isBackgroundHeartbeat: Boolean = false,
 ) {
     if (!onlineScanInFlight.compareAndSet(false, true)) {
         pendingOnlineRescan.set(true)
@@ -178,9 +179,29 @@ internal fun LauncherActivity.refreshOnlineHostsQuietly(
             val curKeySnapshot = currentHostKey()
             val foundKeys = found.map { it.hostId.ifEmpty { it.ip } }.toSet()
             val mergedFound = found.toMutableList()
+            if (isBackgroundHeartbeat && EmbeddedTailscaleManager.currentSnapshot.mode == EmbeddedTailscaleManager.Mode.RUNNING) {
+                for (h in found) {
+                    tailscaleMissGraceByHostId.remove(h.hostId)
+                }
+                for (prev in discoveredHosts) {
+                    if (prev.hostId !in foundKeys && HostDiscovery.isTailscaleOrCgnatAddress(prev.ip)) {
+                        val misses = (tailscaleMissGraceByHostId[prev.hostId] ?: 0) + 1
+                        val maxGraceMisses = if (EmbeddedTailscaleManager.onlinePeerIps().any { it == prev.ip || it in prev.addresses }) 3 else 1
+                        if (misses <= maxGraceMisses) {
+                            tailscaleMissGraceByHostId[prev.hostId] = misses
+                            mergedFound.add(prev)
+                        } else {
+                            tailscaleMissGraceByHostId.remove(prev.hostId)
+                        }
+                    }
+                }
+            } else {
+                tailscaleMissGraceByHostId.clear()
+            }
+            val mergedFoundKeys = mergedFound.map { it.hostId.ifEmpty { it.ip } }.toSet()
             val confirmedLostKeys = ArrayList<String>()
             val vanishedActiveBgKeys = StreamWindowRegistry.activeHostKeys()
-                .filter { it.isNotEmpty() && it != curKeySnapshot && it !in foundKeys }
+                .filter { it.isNotEmpty() && it != curKeySnapshot && it !in mergedFoundKeys }
             if (vanishedActiveBgKeys.isNotEmpty()) {
                 for (activeKey in vanishedActiveBgKeys) {
                     val saved = allSaved.firstOrNull { it.hostId == activeKey }
@@ -701,6 +722,7 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
     if (nextKey != prevHostKey) {
         isHostUpdatePolling = false
         userInitiatedUpdateHostKey = ""
+        lastHostTailscaleStatus = null
         hostUpdateStatus = host.updateStatus
         updateHostUpdateBannerUi()
     }
@@ -730,44 +752,77 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
     scope.launch {
         try {
             var activeHost = host
-            var activeToken = token
+            var activeToken: String = token
             val (res, st, pingUpd) = withContext(Dispatchers.IO) {
-                try {
-                    val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeToken)
-                    val d = try {
-                        Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeToken)
-                    } catch (_: Exception) {
-                        null
-                    }
-                    val u = try {
-                        Desk2XRProtocol.pingHost(activeHost.ip, activeHost.port, activeToken)
-                    } catch (_: Exception) {
-                        activeHost.updateStatus
-                    }
-                    Triple(s, d, u)
-                } catch (firstErr: Exception) {
-                    val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == activeHost.hostId }
-                    val altHost = if (saved != null) HostDiscovery.probeSavedHostFast(saved, 900) else null
-                    if (altHost != null) {
-                        val altTok = HostStore.findTokenByIdOrIp(prefs, altHost.hostId, altHost.ip, saved?.addresses ?: emptyList()) ?: activeToken
-                        activeHost = altHost
-                        activeToken = altTok
-                        val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, activeToken)
+                val isTs = HostDiscovery.isTailscaleOrCgnatAddress(activeHost.ip)
+                val maxAttempts = if (isTs) 3 else 1
+                val saved = HostStore.loadAll(prefs).firstOrNull { it.hostId == activeHost.hostId }
+                var lastErr: Exception? = null
+                var resultTriple: Triple<SourcesResult, DisplayState?, HostUpdateStatus>? = null
+                for (attempt in 1..maxAttempts) {
+                    try {
+                        if (attempt >= 2 && saved != null) {
+                            delay(if (attempt == 2) 1200L else 2000L)
+                            val altHost = HostDiscovery.probeSavedHostFast(saved, 1500)
+                            if (altHost != null) {
+                                val altTok = HostStore.findTokenByIdOrIp(
+                                    prefs,
+                                    altHost.hostId,
+                                    altHost.ip,
+                                    saved.addresses
+                                ) ?: activeToken
+                                activeHost = altHost
+                                activeToken = altTok
+                            }
+                        }
+                        val tok = activeToken
+                        val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, tok)
                         val d = try {
-                            Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, activeToken)
+                            Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, tok)
                         } catch (_: Exception) {
                             null
                         }
                         val u = try {
-                            Desk2XRProtocol.pingHost(activeHost.ip, activeHost.port, activeToken)
+                            Desk2XRProtocol.pingHost(activeHost.ip, activeHost.port, tok)
                         } catch (_: Exception) {
                             activeHost.updateStatus
                         }
-                        Triple(s, d, u)
-                    } else {
-                        throw firstErr
+                        resultTriple = Triple(s, d, u)
+                        break
+                    } catch (se: SecurityException) {
+                        throw se
+                    } catch (err: Exception) {
+                        lastErr = err
+                        if (attempt == 1 && !isTs && saved != null) {
+                            val altHost = HostDiscovery.probeSavedHostFast(saved, 900)
+                            if (altHost != null) {
+                                val altTok = HostStore.findTokenByIdOrIp(
+                                    prefs,
+                                    altHost.hostId,
+                                    altHost.ip,
+                                    saved.addresses
+                                ) ?: activeToken
+                                activeHost = altHost
+                                activeToken = altTok
+                                val tok = activeToken
+                                val s = Desk2XRProtocol.fetchSources(activeHost.ip, activeHost.port, tok)
+                                val d = try {
+                                    Desk2XRProtocol.fetchDisplayState(activeHost.ip, activeHost.port, tok)
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                val u = try {
+                                    Desk2XRProtocol.pingHost(activeHost.ip, activeHost.port, tok)
+                                } catch (_: Exception) {
+                                    activeHost.updateStatus
+                                }
+                                resultTriple = Triple(s, d, u)
+                                break
+                            }
+                        }
                     }
                 }
+                resultTriple ?: throw (lastErr ?: java.io.IOException("connect_failed"))
             }
             if (reqGen != connectHostGeneration) return@launch
             val activeHostKey = activeHost.hostId.ifEmpty { activeHost.ip }
@@ -914,12 +969,13 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
             currentHostVolumePercent(activeHostKey)
             if (!fromStreamFocus) {
                 val activeOtherAudio = AudioBridge.isActiveForOtherHost(activeHostKey)
-                val savedHostSpk = if (prefs.contains("speaker_on_$activeHostKey")) {
+                val hasExplicitHostSpkPref = prefs.contains("speaker_on_$activeHostKey")
+                val savedHostSpk = if (hasExplicitHostSpkPref) {
                     prefs.getBoolean("speaker_on_$activeHostKey", false)
                 } else {
                     !activeOtherAudio && prefs.getBoolean("speaker_on", false)
                 }
-                val wantSpk = AudioBridge.isSpeakerOn(activeHostKey) || savedHostSpk || (finalSt?.arOnlyMode == true)
+                val wantSpk = AudioBridge.isSpeakerOn(activeHostKey) || savedHostSpk || (!hasExplicitHostSpkPref && finalSt?.arOnlyMode == true)
                 val curMic = AudioBridge.isMicOn(activeHostKey)
                 if (wantSpk) {
                     prefs.edit().putBoolean("speaker_on_$activeHostKey", true).putBoolean("speaker_on", true).apply()
@@ -990,7 +1046,11 @@ internal fun LauncherActivity.connectToHost(host: DiscoveredHost, fromStreamFocu
                 }
                 return@launch
             }
-            discoveredHosts = discoveredHosts.filterNot { it.hostId == host.hostId }
+            val keepOnlineTsTab = HostDiscovery.isTailscaleOrCgnatAddress(host.ip) &&
+                EmbeddedTailscaleManager.onlinePeerIps().any { it == host.ip || it in host.addresses }
+            if (!keepOnlineTsTab) {
+                discoveredHosts = discoveredHosts.filterNot { it.hostId == host.hostId }
+            }
             val fallback = if (
                 prevConnectedHost != null &&
                 prevConnectedHost.hostId != host.hostId &&
@@ -1165,7 +1225,8 @@ internal fun LauncherActivity.startHeartbeatLoop() {
             if (shouldRefreshOnline && isActivityVisible) {
                 refreshOnlineHostsQuietly(
                     includeSubnetSweep = false,
-                    unicastSavedOnly = hasActiveStream || isCurrentHostConnected
+                    unicastSavedOnly = hasActiveStream || isCurrentHostConnected,
+                    isBackgroundHeartbeat = true
                 )
             }
             val bgKeys = (StreamWindowRegistry.activeHostKeys() + activatedSessionHostKeys.toList())

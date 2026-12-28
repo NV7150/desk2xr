@@ -75,6 +75,7 @@ Google Play 封閉測試（`Alpha`）採**自助即時加入**，無需等待開
 - **可選 Full Space 空間座艙（`v0.4.2`）**：預設維持 Home Space 並存體驗，按需切換至平滑轉頭透視（最大 12.5%、1.0 秒保留）、自訂副手掌心手勢列、Spatial Pose v2、恢復時手部追蹤自動重連、XR 預設選單、雙層配置預設、6DoF 整體移動、跟隨模式與焦點連動 PC 分頁切換
 - **App Window 模式、3 OS 啟動器、防遮蔽與 IME 候選疊加（`v0.4.4`）**：整合 Windows 工作列、macOS Dock（支援彈出視窗合成）、Ubuntu Linux Mutter `RecordWindow`（GNOME 最愛與 Wayland CSD 陰影裁切）的釘選程式與執行中視窗，具備去重比對、多視窗徽章、可關閉縮圖、無 VDD 非管理員主機預設開啟 Apps 分頁、Full Space 等比即時縮放、跳躍清單、GPU 疊加層、動態防遮蔽維持背景影片播放、0 Mbps 保活、視野外限幀、零拷貝與奇數尺寸 1:1 裁切、通知轉送、藍牙鍵盤擷取、安全 ASCII 軟鍵盤、Win11 IME 疊加、`rcWork` 限制及重連/解鎖後 AR 專用與自動關閉螢幕復原，並支援 48kHz `float32` 與應用別空間音訊（`KDA2`）
 - **三系統遠端鎖定、Lock/UAC 磚塊與自動鎖定（`v0.4.4`）**：可由 XR 控制中心鎖定 Windows / macOS / Ubuntu Linux，支援三系統鎖定畫面自動開啟（含 Apps 分頁 Lock/UAC 磚塊、macOS 鎖定喚醒與 ASCII 按鍵輸入）與意外斷線自動鎖定
+- **四平台內建免 VPN Tailscale（`v0.4.5`）**：於 Windows、macOS、Ubuntu Linux 主機與 Android XR 內建使用者空間 Tailscale（`tsnet`, BSD-3-Clause），無需另裝 VPN App 或 `VpnService` 權限；系統 Tailscale 啟用時自動禮讓，二進位檔精簡約 21–23%，並支援 35 種語言介面（[指南](../tailscale-remote-access.md)）
 
 ## 配置範例：多 PC 空間 KVM
 

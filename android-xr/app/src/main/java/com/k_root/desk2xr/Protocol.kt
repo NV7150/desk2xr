@@ -256,6 +256,8 @@ object Desk2XRProtocol {
     const val CHAN_CONTROL = 4
     const val CHAN_COUNT = 5
     const val TYPE_FEEDBACK_METRICS = 1
+    const val FB_FLAG_DECODER_BACKLOG = 0x0002
+    const val FB_FLAG_IDLE_KEEPALIVE_ACK = 0x0004
     const val TYPE_GAMEPAD_STATE = 1
     const val TYPE_GAMEPAD_FEEDBACK = 2
     const val TYPE_CTRL_SET_WIN_H_HOOK = 1
@@ -423,7 +425,7 @@ object Desk2XRProtocol {
         var conn: HttpURLConnection? = null
         return try {
             val url = URL("http://$ip:$port/api/info")
-            conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
                 requestMethod = "GET"
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
@@ -445,14 +447,15 @@ object Desk2XRProtocol {
         timeoutMs: Int = 600,
         via: String? = null,
     ): DiscoveredHost? = withContext(Dispatchers.IO) {
-        val sock = Socket()
+        val sockRef = java.util.concurrent.atomic.AtomicReference<Socket?>(null)
         val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
             if (cause != null) {
-                try { sock.close() } catch (_: Exception) {}
+                try { sockRef.get()?.close() } catch (_: Exception) {}
             }
         }
+        var sock: Socket? = null
         try {
-            sock.connect(InetSocketAddress(ip, port), timeoutMs)
+            sock = Desk2XRNet.connectTcp(ip, port, timeoutMs, socketHolder = sockRef)
             sock.soTimeout = timeoutMs
             val out = sock.getOutputStream()
             val req = "GET /api/info HTTP/1.1\r\nHost: $ip:$port\r\nConnection: close\r\n\r\n"
@@ -502,7 +505,7 @@ object Desk2XRProtocol {
             null
         } finally {
             cancelHandle?.dispose()
-            try { sock.close() } catch (_: Exception) {}
+            try { sock?.close() } catch (_: Exception) {}
         }
     }
 
@@ -542,7 +545,7 @@ object Desk2XRProtocol {
 
     fun pair(ip: String, port: Int, secret: String, deviceName: String, isOneTimeKey: Boolean = false): PairResult {
         val url = URL("http://$ip:$port/api/pair")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "POST"
             connectTimeout = 4000
             readTimeout = 4000
@@ -598,10 +601,11 @@ object Desk2XRProtocol {
 
     fun fetchSources(ip: String, port: Int, token: String): SourcesResult {
         val url = URL("http://$ip:$port/api/sources")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val tMs = if (HostDiscovery.isTailscaleOrCgnatAddress(ip)) 7500 else 4000
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "GET"
-            connectTimeout = 4000
-            readTimeout = 4000
+            connectTimeout = tMs
+            readTimeout = tMs
             setRequestProperty("Authorization", "Bearer $token")
             setRequestProperty("Connection", "close")
         }
@@ -759,7 +763,7 @@ object Desk2XRProtocol {
 
     fun queryHostEditableFocus(ip: String, port: Int, token: String): Boolean? {
         val url = URL("http://$ip:$port/api/input/editable_focus")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "GET"
             connectTimeout = 900
             readTimeout = 900
@@ -780,7 +784,7 @@ object Desk2XRProtocol {
 
     fun pollHostNotifications(ip: String, port: Int, token: String, sinceSeq: Long): HostNotificationsPollResult? {
         val url = URL("http://$ip:$port/api/notifications/poll?since=$sinceSeq")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "GET"
             connectTimeout = 2500
             readTimeout = 2500
@@ -825,10 +829,11 @@ object Desk2XRProtocol {
 
     fun pingHost(ip: String, port: Int, token: String): HostUpdateStatus {
         val url = URL("http://$ip:$port/api/ping")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val tMs = if (HostDiscovery.isTailscaleOrCgnatAddress(ip)) 5500 else 2500
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "GET"
-            connectTimeout = 2500
-            readTimeout = 2500
+            connectTimeout = tMs
+            readTimeout = tMs
             setRequestProperty("Authorization", "Bearer $token")
             setRequestProperty("Connection", "close")
         }
@@ -848,7 +853,7 @@ object Desk2XRProtocol {
 
     private fun postHostUpdateAction(ip: String, port: Int, token: String, path: String, readTimeoutMs: Int): HostUpdateStatus {
         val url = URL("http://$ip:$port$path")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "POST"
             connectTimeout = 4000
             readTimeout = readTimeoutMs
@@ -892,7 +897,7 @@ object Desk2XRProtocol {
         connectPort: Int = 0,
     ): AdbPairResult {
         val url = URL("http://$ip:$port/api/adb/pair")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "POST"
             connectTimeout = 5000
             readTimeout = 12000
@@ -932,7 +937,7 @@ object Desk2XRProtocol {
 
     fun triggerHostSetupAction(ip: String, port: Int, token: String, action: String): HostSetupActionResult {
         val url = URL("http://$ip:$port/api/host/setup/action")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "POST"
             connectTimeout = 4000
             readTimeout = 8000
@@ -964,7 +969,7 @@ object Desk2XRProtocol {
 
     fun disconnectHostSession(ip: String, port: Int, token: String): DisplayState? {
         val url = URL("http://$ip:$port/api/session/disconnect")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "POST"
             connectTimeout = 3000
             readTimeout = 3500
@@ -1013,7 +1018,7 @@ object Desk2XRProtocol {
 
     fun fetchDisplayState(ip: String, port: Int, token: String): DisplayState {
         val url = URL("http://$ip:$port/api/display/state")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "GET"
             connectTimeout = 4000
             readTimeout = 4000
@@ -1032,7 +1037,7 @@ object Desk2XRProtocol {
 
     private fun postDisplayJson(ip: String, port: Int, token: String, path: String, bodyObj: JSONObject): DisplayState {
         val url = URL("http://$ip:$port$path")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "POST"
             connectTimeout = 5000
             readTimeout = 10000
@@ -1059,7 +1064,7 @@ object Desk2XRProtocol {
         return try {
             val encId = java.net.URLEncoder.encode(id, "UTF-8")
             val url = URL("http://$ip:$port/api/thumbnail?id=$encId&w=$maxW")
-            conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
                 requestMethod = "GET"
                 connectTimeout = 2000
                 readTimeout = 2500
@@ -1088,7 +1093,7 @@ object Desk2XRProtocol {
         var conn: HttpURLConnection? = null
         return try {
             val url = URL("http://$ip:$port/api/system/lock")
-            conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
                 requestMethod = "POST"
                 connectTimeout = 2000
                 readTimeout = 2000
@@ -1120,7 +1125,7 @@ object Desk2XRProtocol {
             }
             val body = JSONObject().put("ids", arr)
             val url = URL("http://$ip:$port/api/window/close")
-            conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
                 requestMethod = "POST"
                 connectTimeout = 2500
                 readTimeout = 3000
@@ -1152,7 +1157,7 @@ object Desk2XRProtocol {
             val qWin = java.net.URLEncoder.encode(windowId, "UTF-8")
             val qName = java.net.URLEncoder.encode(appName, "UTF-8")
             val url = URL("http://$ip:$port/api/shell/taskbar/menu?app_id=$qApp&window_id=$qWin&name=$qName")
-            conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
                 requestMethod = "GET"
                 connectTimeout = 2000
                 readTimeout = 2500
@@ -1239,7 +1244,7 @@ object Desk2XRProtocol {
                 if (cy > 0) put("cy", cy)
             }
             val url = URL("http://$ip:$port/api/shell/taskbar/menu/invoke")
-            conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
                 requestMethod = "POST"
                 connectTimeout = 2500
                 readTimeout = 4000
@@ -1262,7 +1267,7 @@ object Desk2XRProtocol {
         return try {
             val encId = java.net.URLEncoder.encode(id, "UTF-8")
             val url = URL("http://$ip:$port/api/window/icon?id=$encId&size=$sizePx")
-            conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
                 requestMethod = "GET"
                 connectTimeout = 2000
                 readTimeout = 2000
@@ -1286,7 +1291,7 @@ object Desk2XRProtocol {
         return try {
             val encId = java.net.URLEncoder.encode(id, "UTF-8")
             val url = URL("http://$ip:$port/api/window/thumbnail?id=$encId")
-            conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
                 requestMethod = "GET"
                 connectTimeout = 1800
                 readTimeout = 2000
@@ -1318,7 +1323,7 @@ object Desk2XRProtocol {
             val encAppId = java.net.URLEncoder.encode(appId, "UTF-8")
             val encName = java.net.URLEncoder.encode(name, "UTF-8")
             val url = URL("http://$ip:$port/api/shell/taskbar/icon?app_id=$encAppId&name=$encName&size=$sizePx")
-            conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
                 requestMethod = "GET"
                 connectTimeout = 2000
                 readTimeout = 2500
@@ -1361,7 +1366,7 @@ object Desk2XRProtocol {
                 }
             }
             val url = URL("http://$ip:$port/api/shell/taskbar/action")
-            conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
                 requestMethod = "POST"
                 connectTimeout = 2500
                 readTimeout = 3000
@@ -1393,7 +1398,7 @@ object Desk2XRProtocol {
             put("height", height)
         }
         val url = URL("http://$ip:$port/api/window/resize")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "POST"
             connectTimeout = 3000
             readTimeout = 5000
@@ -1527,7 +1532,7 @@ object Desk2XRProtocol {
         paceBytesPerSec: Long = 0L,
     ): String? {
         val url = URL("http://$ip:$port/api/clipboard/files")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "GET"
             connectTimeout = 4000
             readTimeout = 20000
@@ -1579,7 +1584,7 @@ object Desk2XRProtocol {
         val len = srcFile.length()
         if (len <= 0L) return false
         val url = URL("http://$ip:$port/api/clipboard/files?paste=${if (paste) 1 else 0}")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "POST"
             connectTimeout = 4000
             readTimeout = 25000
@@ -1633,7 +1638,7 @@ object Desk2XRProtocol {
         anchorArea: Long
     ): AdaptAspectResult {
         val url = URL("http://$ip:$port/api/display/adapt_aspect")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "POST"
             connectTimeout = 5000
             readTimeout = 8000
@@ -1685,7 +1690,7 @@ object Desk2XRProtocol {
 
     fun fitMonitorWindows(ip: String, port: Int, token: String, id: String): FitWindowResult {
         val url = URL("http://$ip:$port/api/display/fit_window")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "POST"
             connectTimeout = 5000
             readTimeout = 8000
@@ -1722,7 +1727,7 @@ object Desk2XRProtocol {
 
     fun fetchHostClipboard(ip: String, port: Int, token: String): String {
         val url = URL("http://$ip:$port/api/clipboard")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "GET"
             connectTimeout = 3000
             readTimeout = 3000
@@ -1757,7 +1762,7 @@ object Desk2XRProtocol {
         maxBytes: Int = 10 * 1024 * 1024,
     ): HostClipboardPayload? {
         val url = URL("http://$ip:$port/api/clipboard?accept=any")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "GET"
             connectTimeout = 3000
             readTimeout = 8000
@@ -1801,7 +1806,7 @@ object Desk2XRProtocol {
         preserve: Boolean = false,
     ): Boolean {
         val url = URL("http://$ip:$port/api/clipboard?paste=${if (paste) 1 else 0}&preserve=${if (preserve) 1 else 0}")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
             requestMethod = "POST"
             connectTimeout = 3000
             readTimeout = 8000
@@ -1942,6 +1947,97 @@ object Desk2XRProtocol {
 
     fun parseSemverTriple(raw: String): IntArray? =
         StreamWireCodec.parseSemverTriple(raw)
+
+    data class HostTailscaleStatus(
+        val ok: Boolean = false,
+        val enabled: Boolean = false,
+        val binaryPresent: Boolean = false,
+        val mode: String = "off",
+        val backendState: String = "Stopped",
+        val tailscaleIp: String = "",
+        val authUrl: String = "",
+        val hostname: String = "",
+        val error: String = "",
+    )
+
+    fun fetchHostTailscaleStatus(ip: String, port: Int, token: String): HostTailscaleStatus {
+        val url = URL("http://$ip:$port/api/tailscale/status")
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
+            requestMethod = "GET"
+            connectTimeout = 4000
+            readTimeout = 4000
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            if (code !in 200..299) return HostTailscaleStatus(ok = false, error = "HTTP $code")
+            val j = JSONObject(text)
+            HostTailscaleStatus(
+                ok = j.optBoolean("ok", true),
+                enabled = j.optBoolean("enabled", false),
+                binaryPresent = j.optBoolean("binary_present", false),
+                mode = j.optString("mode", "off"),
+                backendState = j.optString("backend_state", "Stopped"),
+                tailscaleIp = j.optString("tailscale_ip", ""),
+                authUrl = j.optString("auth_url", ""),
+                hostname = j.optString("hostname", ""),
+                error = j.optString("error", ""),
+            )
+        } catch (e: Exception) {
+            HostTailscaleStatus(ok = false, error = e.message.orEmpty())
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    fun configureHostTailscale(
+        ip: String,
+        port: Int,
+        token: String,
+        enabled: Boolean? = null,
+        action: String? = null,
+    ): HostTailscaleStatus {
+        val url = URL("http://$ip:$port/api/tailscale/config")
+        val conn = Desk2XRNet.openHttpUrl(url.toString()).apply {
+            requestMethod = "POST"
+            connectTimeout = 5000
+            readTimeout = 15000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Connection", "close")
+        }
+        return try {
+            val payload = JSONObject().apply {
+                if (enabled != null) put("enabled", enabled)
+                if (!action.isNullOrEmpty()) put("action", action)
+            }.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+            if (code !in 200..299) return HostTailscaleStatus(ok = false, error = "HTTP $code: $text")
+            val j = JSONObject(text)
+            HostTailscaleStatus(
+                ok = j.optBoolean("ok", true),
+                enabled = j.optBoolean("enabled", false),
+                binaryPresent = j.optBoolean("binary_present", false),
+                mode = j.optString("mode", "off"),
+                backendState = j.optString("backend_state", "Stopped"),
+                tailscaleIp = j.optString("tailscale_ip", ""),
+                authUrl = j.optString("auth_url", ""),
+                hostname = j.optString("hostname", ""),
+                error = j.optString("error", ""),
+            )
+        } catch (e: Exception) {
+            HostTailscaleStatus(ok = false, error = e.message.orEmpty())
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
+        }
+    }
 
     fun isNewerSemver(currentVer: String, candidateVer: String): Boolean =
         StreamWireCodec.isNewerSemver(currentVer, candidateVer)

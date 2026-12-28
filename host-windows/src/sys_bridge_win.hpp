@@ -1764,6 +1764,12 @@ public:
         return false;
     }
 
+    static bool should_nudge_dxgi_wait_tick(int noFrameTicks) noexcept {
+        if (noFrameTicks < 0) return false;
+        if (noFrameTicks < 16) return (noFrameTicks % 4) == 3;
+        return (noFrameTicks % 12) == 0;
+    }
+
     bool capture_primary_bgra(
         std::vector<uint8_t>& outPixels,
         int& outW,
@@ -1777,10 +1783,13 @@ public:
             m_dxgiNoFrameTicks = 0;
             return true;
         }
-        if (m_dup && m_dxgiNoFrameTicks < 16) {
-            // Wait for DXGI initial frame instead of falling back to blank GDI BitBlt on Lock/LogonUI
-            ++m_dxgiNoFrameTicks;
-            return false;
+        if (m_dup) {
+            const int prevTicks = m_dxgiNoFrameTicks;
+            m_dxgiNoFrameTicks = (m_dxgiNoFrameTicks >= 1000000) ? 16 : (m_dxgiNoFrameTicks + 1);
+            if (prevTicks < 16) {
+                // Wait for DXGI initial frame instead of falling back to blank GDI BitBlt on Lock/LogonUI
+                return false;
+            }
         }
         return capture_gdi(outPixels, outW, outH, outLeft, outTop);
     }
@@ -1886,7 +1895,8 @@ private:
             DXGI_ADAPTER_DESC1 ad{};
             if (FAILED(adapter->GetDesc1(&ad)) || (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
 
-            bool knownGpuVendor = (ad.VendorId == 0x10DE || ad.VendorId == 0x1002 || ad.VendorId == 0x8086);
+            bool knownGpuVendor = (ad.VendorId == 0x10DE || ad.VendorId == 0x1002 || ad.VendorId == 0x8086 ||
+                                   ad.VendorId == 0x5143 || ad.VendorId == 0x17CB || ad.VendorId == 0x4D4F4351);
             SIZE_T score = (ad.DedicatedVideoMemory > 0)
                 ? ad.DedicatedVideoMemory
                 : (knownGpuVendor ? (ad.SharedSystemMemory / 4 + 1) : 1);
@@ -1989,6 +1999,19 @@ private:
         return true;
     }
 
+    static void send_zero_net_dxgi_nudge() {
+        INPUT nudges[2]{};
+        nudges[0].type = INPUT_MOUSE;
+        nudges[0].mi.dx = 1;
+        nudges[0].mi.dy = 0;
+        nudges[0].mi.dwFlags = MOUSEEVENTF_MOVE;
+        nudges[1].type = INPUT_MOUSE;
+        nudges[1].mi.dx = -1;
+        nudges[1].mi.dy = 0;
+        nudges[1].mi.dwFlags = MOUSEEVENTF_MOVE;
+        SendInput(2, nudges, sizeof(INPUT));
+    }
+
     bool capture_dxgi(
         std::vector<uint8_t>& outPixels,
         int& outW,
@@ -2000,10 +2023,7 @@ private:
         if (!ensure_dxgi()) return false;
         if (!m_sentInitialNudge) {
             m_sentInitialNudge = true;
-            INPUT nudge{};
-            nudge.type = INPUT_MOUSE;
-            nudge.mi.dwFlags = MOUSEEVENTF_MOVE;
-            SendInput(1, &nudge, sizeof(nudge));
+            send_zero_net_dxgi_nudge();
         }
         DXGI_OUTDUPL_FRAME_INFO fi{};
         winrt::com_ptr<IDXGIResource> res;
@@ -2026,11 +2046,8 @@ private:
                 if (outWasTimeoutCached) *outWasTimeoutCached = true;
                 return true;
             }
-            if ((m_dxgiNoFrameTicks % 4) == 3) {
-                INPUT nudge{};
-                nudge.type = INPUT_MOUSE;
-                nudge.mi.dwFlags = MOUSEEVENTF_MOVE;
-                SendInput(1, &nudge, sizeof(nudge));
+            if (should_nudge_dxgi_wait_tick(m_dxgiNoFrameTicks)) {
+                send_zero_net_dxgi_nudge();
             }
             return false;
         }

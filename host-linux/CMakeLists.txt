@@ -24,6 +24,7 @@ add_executable(desk2xr-host
     src/watchdog.cpp
     src/input_crypto.cpp
     src/discovery.cpp
+    src/tsbridge_linux.cpp
     src/mutter_backend.cpp
     src/video_encoder.cpp
     src/audio_pipeline.cpp

@@ -36,6 +36,7 @@ swiftc -O -target "$TARGET" \
     "$SCRIPT_DIR/src/ClipboardSync.swift" \
     "$SCRIPT_DIR/src/KbBridge.swift" \
     "$SCRIPT_DIR/src/UsbBridge.swift" \
+    "$SCRIPT_DIR/src/TsBridgeSupervisor.swift" \
     "$SCRIPT_DIR/src/Discovery.swift" \
     "$SCRIPT_DIR/src/McpServer.swift" \
     "$SCRIPT_DIR/src/XrViewWindowMac.swift" \
@@ -66,6 +67,9 @@ swiftc -O -target "$TARGET" \
     -lc++
 
 cp "$SCRIPT_DIR/Info.plist" "$CONTENTS_DIR/Info.plist"
+
+echo "[build] Staging built-in Tailscale sidecar (darwin-arm64)..."
+"$SCRIPT_DIR/../scripts/stage_tsbridge.sh" darwin-arm64 "$CONTENTS_DIR/Resources/tsbridge/desk2xr-tsbridge"
 
 SIGN_ID="${DESK2XR_SIGN_IDENTITY:-}"
 if [ -z "$SIGN_ID" ]; then

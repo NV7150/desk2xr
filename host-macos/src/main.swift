@@ -410,13 +410,33 @@ func runSelfTest() -> Int32 {
         return 1
     }
 
+    // 10. Built-in Tailscale bridge helpers check
+    guard TsBridgeSupervisor.sanitizeHostname("My Mac mini") == "desk2xr-my-mac-mini",
+          isTailscaleCgnatIp("100.64.0.1"),
+          isTailscaleCgnatIp("100.127.255.254"),
+          !isTailscaleCgnatIp("100.63.255.254"),
+          !isTailscaleCgnatIp("192.0.2.10"),
+          TsBridgeSupervisor.verifyBridgeHeadersStatic(expectedSecret: "0123456789abcdef", secretHdr: "0123456789abcdef", peerHdr: "100.64.0.20") == "100.64.0.20",
+          TsBridgeSupervisor.verifyBridgeHeadersStatic(expectedSecret: "0123456789abcdef", secretHdr: "wrongsecret00000", peerHdr: "100.64.0.20") == nil,
+          TsBridgeSupervisor.verifyBridgeHeadersStatic(expectedSecret: "0123456789abcdef", secretHdr: "0123456789abcdef", peerHdr: "192.0.2.5") == nil else {
+        fputs("FAIL [tsbridge]: helper validation failed\n", stderr)
+        return 1
+    }
+    let qrMerged = pickPairingQrIps(mergeEffectiveHostIps(["192.0.2.10", "198.51.100.10", "10.0.0.2"], embeddedTsIp: "100.64.0.10"))
+    guard qrMerged.contains("100.64.0.10") && qrMerged.count <= 3 else {
+        fputs("FAIL [tsbridge]: pickPairingQrIps mismatch: \(qrMerged)\n", stderr)
+        return 1
+    }
+    print("PASS [tsbridge] hostname sanitize, CGNAT, header verify, PairingQrIps")
+
     print("ALL SELF-TESTS PASSED")
     return 0
 }
 
 func makePairingQrUrl(port: UInt16) -> String {
     let snap = ConfigStore.shared.snapshot()
-    let ips = getLocalIPv4Addresses().joined(separator: ",")
+    let effIps = mergeEffectiveHostIps(getLocalIPv4Addresses(), embeddedTsIp: TsBridgeSupervisor.shared.activeTailscaleIp())
+    let ips = pickPairingQrIps(effIps).joined(separator: ",")
     let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=?+"))
     let encName = snap.config.server_name.addingPercentEncoding(withAllowedCharacters: allowed) ?? "Mac"
     let vdd = DisplayManager.shared.isVddAvailable ? "1" : "0"
@@ -512,6 +532,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: "\(ips):\(server.tcpPort)", action: nil, keyEquivalent: ""))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: HostI18n.t("show_qr"), action: #selector(showPairingQrWindow), keyEquivalent: ""))
+        menu.addItem(.separator())
+        let tsSnap = TsBridgeSupervisor.shared.snapshot()
+        let tsLabel: String
+        if tsSnap.mode == "os_tailscale" {
+            tsLabel = "Tailscale: OS (\(tsSnap.tailscaleIp))"
+        } else if tsSnap.backendState == "Running" && !tsSnap.tailscaleIp.isEmpty {
+            tsLabel = "Tailscale: \(tsSnap.tailscaleIp)"
+        } else if tsSnap.backendState == "NeedsLogin" {
+            tsLabel = HostI18n.isJapanese ? "Tailscale: ログインが必要" : "Tailscale: Sign-in required"
+        } else if tsSnap.enabled {
+            tsLabel = "Tailscale: \(tsSnap.backendState)"
+        } else {
+            tsLabel = HostI18n.isJapanese ? "Tailscale: オフ" : "Tailscale: Off"
+        }
+        let tsHeader = NSMenuItem(title: tsLabel, action: nil, keyEquivalent: "")
+        tsHeader.isEnabled = false
+        menu.addItem(tsHeader)
+        let tsToggle = NSMenuItem(
+            title: HostI18n.isJapanese ? "内蔵 Tailscale を有効化" : "Enable Built-in Tailscale",
+            action: #selector(toggleTailscale),
+            keyEquivalent: ""
+        )
+        tsToggle.state = tsSnap.enabled ? .on : .off
+        tsToggle.isEnabled = (tsSnap.mode != "os_tailscale")
+        menu.addItem(tsToggle)
+        if tsSnap.enabled && tsSnap.mode != "os_tailscale" {
+            if tsSnap.backendState == "NeedsLogin" {
+                menu.addItem(NSMenuItem(
+                    title: HostI18n.isJapanese ? "Tailscale にログイン..." : "Sign in to Tailscale...",
+                    action: #selector(loginTailscale),
+                    keyEquivalent: ""
+                ))
+            } else if tsSnap.backendState == "Running" {
+                menu.addItem(NSMenuItem(
+                    title: HostI18n.isJapanese ? "Tailscale からログアウト" : "Sign out of Tailscale",
+                    action: #selector(logoutTailscale),
+                    keyEquivalent: ""
+                ))
+            }
+        }
         menu.addItem(NSMenuItem(title: HostI18n.isJapanese ? "権限セットアップ..." : "Permission Setup...", action: #selector(showPermissionWizard), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: HostI18n.t("open_log"), action: #selector(openLogFile), keyEquivalent: ""))
         if upd.state == "downloading" {
@@ -638,7 +698,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func showPairingQrWindow() {
         let snap = ConfigStore.shared.snapshot()
-        let ips = getLocalIPv4Addresses().joined(separator: " / ")
+        let ips = mergeEffectiveHostIps(getLocalIPv4Addresses(), embeddedTsIp: TsBridgeSupervisor.shared.activeTailscaleIp()).joined(separator: " / ")
         let qrUrl = makePairingQrUrl(port: server.tcpPort)
         HostLogger.shared.info("[qr] Showing pairing QR: \(qrUrl)")
 
@@ -715,6 +775,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = AXIsProcessTrustedWithOptions(opts)
         if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func toggleTailscale() {
+        let next = !ConfigStore.shared.isTailscaleEnabled()
+        ConfigStore.shared.setTailscaleEnabled(next)
+        TsBridgeSupervisor.shared.setEnabled(next)
+    }
+
+    @objc private func loginTailscale() {
+        ConfigStore.shared.setTailscaleEnabled(true)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = TsBridgeSupervisor.shared.triggerLogin()
+            if !res.authUrl.isEmpty, let url = URL(string: res.authUrl) {
+                DispatchQueue.main.async {
+                    NSWorkspace.shared.open(url)
+                }
+            } else if !res.ok {
+                HostLogger.shared.warn("[tsbridge] login failed: \(res.error)")
+            }
+        }
+    }
+
+    @objc private func logoutTailscale() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = TsBridgeSupervisor.shared.triggerLogout()
+            if !res.ok {
+                HostLogger.shared.warn("[tsbridge] logout failed: \(res.error)")
+            }
         }
     }
 

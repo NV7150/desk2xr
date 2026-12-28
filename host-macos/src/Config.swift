@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-let DESK2XR_HOST_VERSION = "0.4.4"
+let DESK2XR_HOST_VERSION = "0.4.5"
 let DESK2XR_DEFAULT_TCP_PORT: UInt16 = 49152
 let DESK2XR_DEFAULT_UDP_PORT: UInt16 = 49153
 
@@ -47,6 +47,7 @@ struct HostConfig: Codable {
     var server_name: String
     var pairing_pin: String
     var paired_tokens: [String]
+    var tailscale_enabled: Bool?
 }
 
 final class ConfigStore: @unchecked Sendable {
@@ -76,7 +77,8 @@ final class ConfigStore: @unchecked Sendable {
                 host_id: Self.randomHex(bytes: 8),
                 server_name: cleanName.isEmpty ? "Mac" : cleanName,
                 pairing_pin: Self.randomPin6(),
-                paired_tokens: []
+                paired_tokens: [],
+                tailscale_enabled: false
             )
             try? Self.save(config, to: configUrl)
         }
@@ -113,6 +115,20 @@ final class ConfigStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return config.paired_tokens.contains { constantTimeEquals($0, token) }
+    }
+
+    func isTailscaleEnabled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return config.tailscale_enabled ?? false
+    }
+
+    func setTailscaleEnabled(_ enabled: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if (config.tailscale_enabled ?? false) == enabled { return }
+        config.tailscale_enabled = enabled
+        try? Self.save(config, to: configUrl)
     }
 
     enum PairOutcome {
@@ -232,6 +248,65 @@ func getLocalIPv4Addresses() -> [String] {
     }
     result.sort { ipv4Priority($0) < ipv4Priority($1) }
     return result
+}
+
+func isTailscaleCgnatIp(_ ip: String) -> Bool {
+    let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 4 else { return false }
+    var octets: [Int] = []
+    for p in parts {
+        guard let v = Int(p), v >= 0 && v <= 255, String(v) == p else { return false }
+        octets.append(v)
+    }
+    return octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127
+}
+
+func getOsTailscaleIPv4Addresses() -> [String] {
+    var result: [String] = []
+    var ifaddr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return result }
+    defer { freeifaddrs(ifaddr) }
+
+    var ptr: UnsafeMutablePointer<ifaddrs>? = first
+    while let cur = ptr {
+        let flags = Int32(cur.pointee.ifa_flags)
+        let isUp = (flags & IFF_UP) != 0
+        let isLoopback = (flags & IFF_LOOPBACK) != 0
+        if isUp && !isLoopback, let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+            let name = String(cString: cur.pointee.ifa_name).lowercased()
+            let looksLikeVpn = name.hasPrefix("utun") || name.hasPrefix("tailscale") || name.hasPrefix("wg")
+            if looksLikeVpn {
+                var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: buf)
+                    if isTailscaleCgnatIp(ip) && !result.contains(ip) {
+                        result.append(ip)
+                    }
+                }
+            }
+        }
+        ptr = cur.pointee.ifa_next
+    }
+    return result
+}
+
+func mergeEffectiveHostIps(_ localIps: [String], embeddedTsIp: String) -> [String] {
+    var merged = localIps
+    if !embeddedTsIp.isEmpty && isTailscaleCgnatIp(embeddedTsIp) && !merged.contains(embeddedTsIp) {
+        merged.append(embeddedTsIp)
+    }
+    merged.sort { ipv4Priority($0) < ipv4Priority($1) }
+    return merged
+}
+
+func pickPairingQrIps(_ ips: [String]) -> [String] {
+    let lan = ips.filter { !isTailscaleCgnatIp($0) }
+    let ts = ips.filter { isTailscaleCgnatIp($0) }
+    if !lan.isEmpty {
+        return Array(lan.prefix(2)) + Array(ts.prefix(1))
+    }
+    return Array(ts.prefix(2))
 }
 
 func ipv4ListToJson(_ ips: [String]) -> String {

@@ -43,6 +43,8 @@ inline constexpr uint16_t D2X_TYPE_CTRL_WINDOWS_EPOCH     = 5u;
 inline constexpr uint16_t D2X_TYPE_CTRL_IDLE_KEEPALIVE    = 6u;
 inline constexpr uint16_t D2X_TYPE_CTRL_STREAM_FPS_CAP    = 7u;
 inline constexpr uint16_t D2X_TYPE_CTRL_HOST_NOTIFICATION = 8u;
+inline constexpr uint16_t D2X_FB_FLAG_DECODER_BACKLOG    = 0x0002u;
+inline constexpr uint16_t D2X_FB_FLAG_IDLE_KEEPALIVE_ACK = 0x0004u;
 inline constexpr uint8_t  D2X_GAMEPAD_STATUS_OK            = 0u;
 inline constexpr uint8_t  D2X_GAMEPAD_STATUS_VIGEM_MISSING = 1u;
 inline constexpr uint8_t  D2X_MOD_CTRL  = 0x01u;
@@ -119,6 +121,11 @@ struct D2xFeedbackPayload {
     uint32_t interval_ms;
 };
 static_assert(sizeof(D2xFeedbackPayload) == 24, "D2xFeedbackPayload must be 24 bytes");
+
+inline bool is_feedback_liveness_ack(const D2xFeedbackPayload& fb) noexcept {
+    return fb.rx_frames_delta > 0u ||
+           ((fb.client_flags & D2X_FB_FLAG_IDLE_KEEPALIVE_ACK) != 0u);
+}
 
 struct D2xDeckPayload {
     uint8_t  latched_mods;

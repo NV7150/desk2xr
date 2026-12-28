@@ -162,6 +162,7 @@ class FullSpaceWindowChrome(
     private var expandAnimator: ValueAnimator? = null
     private var chromeEntity: PanelEntity? = null
     private var chromeInteractable: InteractableComponent? = null
+    private var chromeLocalScale: Float = 1f
     private var disposed = false
 
     private var dragActive = false
@@ -1049,7 +1050,7 @@ class FullSpaceWindowChrome(
         val mpp = metersPerPx()
         val parentW = try { parentPanel.size.width.coerceAtLeast(0.20f) } catch (_: Throwable) { 0.53f }
         val pxPerMeterInHost = if (hostWidthPx > 0) (hostWidthPx.toFloat() / parentW) else (1f / mpp)
-        val uiScale = (pxPerMeterInHost * mpp).coerceIn(0.45f, 2.8f)
+        val uiScale = (pxPerMeterInHost * mpp * chromeLocalScale).coerceIn(0.35f, 2.8f)
         menuCard.pivotX = menuCardW * 0.5f
         menuCard.pivotY = 0f
         menuCard.scaleX = uiScale
@@ -1105,10 +1106,10 @@ class FullSpaceWindowChrome(
         val pillPose = computePillPose(parentPanel.size.width, parentPanel.size.height)
         val visWpx = if (isExpanded) expandedW.toFloat() else maxOf(collapsedW, dp(96f)).toFloat()
         val visHpx = if (isExpanded) expandedH.toFloat() else maxOf(collapsedH, dp(28f)).toFloat()
-        val halfWM = (visWpx * mpp * 0.5f) + 0.012f
-        val halfHM = (visHpx * mpp * 0.5f) + 0.012f
+        val halfWM = (visWpx * mpp * 0.5f + 0.012f) * chromeLocalScale
+        val halfHM = (visHpx * mpp * 0.5f + 0.012f) * chromeLocalScale
         return if (kotlin.math.abs(localX) <= halfWM && kotlin.math.abs(localY - pillPose.translation.y) <= halfHM) {
-            localX / mpp
+            localX / (mpp * chromeLocalScale)
         } else {
             null
         }
@@ -1234,8 +1235,20 @@ class FullSpaceWindowChrome(
         }
     }
 
-    fun updateForParentSize(parentWidthM: Float, parentHeightM: Float) {
+    fun updateForParentSize(
+        parentWidthM: Float,
+        parentHeightM: Float,
+        parentScale: Float = 0f,
+        referenceScale: Float = 0f,
+    ) {
         if (disposed) return
+        if (parentScale > 0.05f && referenceScale > 0.05f) {
+            chromeLocalScale = (referenceScale / parentScale).coerceIn(0.35f, 2.5f)
+            try {
+                chromeEntity?.setScale(chromeLocalScale, Space.PARENT)
+            } catch (_: Throwable) {
+            }
+        }
         try {
             chromeEntity?.setPose(computePillPose(parentWidthM, parentHeightM))
         } catch (_: Throwable) {
@@ -1292,7 +1305,7 @@ class FullSpaceWindowChrome(
         val bottomPadM = dp(6f) * mpp
         val gapM = dp(PILL_GAP_ABOVE_WINDOW_DP) * mpp
         // Capsule bottom floats PILL_GAP_ABOVE_WINDOW_DP above the top edge of parentPanel.
-        val y = (parentHeightM * 0.5f) + gapM - bottomPadM + (chromeH * 0.5f)
+        val y = (parentHeightM * 0.5f) + (gapM - bottomPadM + (chromeH * 0.5f)) * chromeLocalScale
         return Pose(Vector3(0f, y, 0.005f))
     }
 

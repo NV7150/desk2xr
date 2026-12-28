@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.4.4"
+    [string]$Version = "0.4.5"
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,6 +31,15 @@ if (Test-Path (Join-Path $AdbBuildDir "adb.exe")) {
     $StageAdbDir = Join-Path $StageDir "adb"
     New-Item -ItemType Directory -Path $StageAdbDir -Force | Out-Null
     Copy-Item (Join-Path $AdbBuildDir "*") $StageAdbDir -Force
+}
+$TsBuildDir = Join-Path $RepoRoot "host-windows\build\tsbridge"
+if (Test-Path (Join-Path $TsBuildDir "desk2xr-tsbridge.exe")) {
+    $StageTsDir = Join-Path $StageDir "tsbridge"
+    New-Item -ItemType Directory -Path $StageTsDir -Force | Out-Null
+    Copy-Item (Join-Path $TsBuildDir "desk2xr-tsbridge.exe") (Join-Path $StageTsDir "desk2xr-tsbridge.exe") -Force
+    if (Test-Path (Join-Path $TsBuildDir "NOTICE.txt")) {
+        Copy-Item (Join-Path $TsBuildDir "NOTICE.txt") (Join-Path $StageTsDir "NOTICE.txt") -Force
+    }
 }
 
 @"
@@ -64,6 +73,12 @@ if (Test-Path $Arm64HostExe) {
     $Arm64VcamDll = Join-Path $RepoRoot "host-windows\build\desk2xr-vcam-arm64.dll"
     if (Test-Path $Arm64VcamDll) {
         Copy-Item $Arm64VcamDll (Join-Path $Arm64StageDir "desk2xr-vcam.dll") -Force
+    }
+    $Arm64TsExe = Join-Path $RepoRoot "host-windows\build\tsbridge\desk2xr-tsbridge-arm64.exe"
+    if (Test-Path $Arm64TsExe) {
+        $Arm64TsDir = Join-Path $Arm64StageDir "tsbridge"
+        New-Item -ItemType Directory -Path $Arm64TsDir -Force | Out-Null
+        Copy-Item $Arm64TsExe (Join-Path $Arm64TsDir "desk2xr-tsbridge.exe") -Force
     }
     Compress-Archive -Path (Join-Path $Arm64StageDir "*") -DestinationPath $Arm64ZipPath -CompressionLevel Optimal
     Write-Host "PACKAGED: $Arm64ZipPath ($([Math]::Round((Get-Item $Arm64ZipPath).Length / 1KB, 1)) KB)"

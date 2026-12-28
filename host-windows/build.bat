@@ -46,6 +46,11 @@ if errorlevel 1 (
     echo ERROR: Failed to stage minimal adb platform-tools
     exit /b 1
 )
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\scripts\Stage-TsBridge.ps1" -HostOnly
+if errorlevel 1 (
+    echo ERROR: Failed to stage desk2xr-tsbridge
+    exit /b 1
+)
 
 set "CL_COMMON=/nologo /std:c++20 /EHsc /bigobj /O2 /Zi /utf-8 /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000006 /I"%~dp0src" /I"%~dp0..\host-common""
 set "CL_LIBS=d3d11.lib dxgi.lib mfplat.lib mf.lib mfreadwrite.lib mfuuid.lib strmiids.lib windowsapp.lib dwmapi.lib user32.lib gdi32.lib gdiplus.lib imm32.lib shell32.lib shlwapi.lib ws2_32.lib advapi32.lib ole32.lib oleaut32.lib winmm.lib dnsapi.lib iphlpapi.lib winhttp.lib bcrypt.lib setupapi.lib cfgmgr32.lib wtsapi32.lib userenv.lib windowscodecs.lib"
@@ -94,6 +99,10 @@ if exist "%VCVARS_DIR%\vcvarsamd64_arm64.bat" (
                 set "ARM64_ERR=!errorlevel!"
                 if "!ARM64_ERR!"=="0" (
                     cl /nologo /std:c++20 /EHsc /O2 /Zi /utf-8 /LD /DWIN32_LEAN_AND_MEAN /I"%~dp0src" "%~dp0src\vcam_source_dll.cpp" /Fe:"desk2xr-vcam-arm64.dll" %VCAM_LIBS% /link /DEF:"%~dp0src\vcam_source.def" /PDBALTPATH:%%_PDB%%
+                    set "ARM64_ERR=!errorlevel!"
+                )
+                if "!ARM64_ERR!"=="0" (
+                    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\scripts\Stage-TsBridge.ps1" -HostOnly -IncludeArm64
                     set "ARM64_ERR=!errorlevel!"
                 )
             ) else (

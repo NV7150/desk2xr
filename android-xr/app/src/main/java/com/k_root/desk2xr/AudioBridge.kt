@@ -1790,15 +1790,17 @@ object AudioBridge {
                 var sock: Socket? = null
 
                 try {
-                    val s = Socket()
-                    s.tcpNoDelay = true
-                    try {
-                        s.trafficClass = 0x10 // IPTOS_LOWDELAY for Wi-Fi WMM AC_VO/VI prioritization
-                    } catch (_: Throwable) {
+                    val s = Desk2XRNet.connectTcp(curIp, curPort, 4000) { cs ->
+                        cs.tcpNoDelay = true
+                        try {
+                            cs.trafficClass = 0x10 // IPTOS_LOWDELAY for Wi-Fi WMM AC_VO/VI prioritization
+                        } catch (_: Throwable) {
+                        }
+                        activeSocket = cs
                     }
+                    s.tcpNoDelay = true
                     sock = s
                     activeSocket = s
-                    s.connect(InetSocketAddress(curIp, curPort), 4000)
                     s.soTimeout = 15000
 
                     val out = BufferedOutputStream(s.getOutputStream(), 8192)

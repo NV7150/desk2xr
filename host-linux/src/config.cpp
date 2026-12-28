@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -103,6 +104,70 @@ std::vector<std::string> getLocalIPv4Addresses() {
         return ipv4Priority(a) < ipv4Priority(b);
     });
     return result;
+}
+
+bool isTailscaleCgnatIp(const std::string& ip) {
+    int a = 0, b = 0, c = 0, d = 0;
+    char trailing = 0;
+    if (std::sscanf(ip.c_str(), "%d.%d.%d.%d%c", &a, &b, &c, &d, &trailing) != 4) return false;
+    if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) return false;
+    char norm[32]{};
+    std::snprintf(norm, sizeof(norm), "%d.%d.%d.%d", a, b, c, d);
+    if (ip != norm) return false;
+    return a == 100 && b >= 64 && b <= 127;
+}
+
+std::vector<std::string> getOsTailscaleIPv4Addresses() {
+    std::vector<std::string> result;
+    struct ifaddrs* ifaddr = nullptr;
+    if (getifaddrs(&ifaddr) != 0 || !ifaddr) return result;
+    for (struct ifaddrs* cur = ifaddr; cur != nullptr; cur = cur->ifa_next) {
+        if (!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET || !cur->ifa_name) continue;
+        unsigned int flags = cur->ifa_flags;
+        if (!(flags & IFF_UP) || (flags & IFF_LOOPBACK)) continue;
+        std::string name(cur->ifa_name);
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        if (name.rfind("tailscale", 0) != 0 && name.rfind("tun", 0) != 0 && name.rfind("wg", 0) != 0) continue;
+        auto* sin = reinterpret_cast<struct sockaddr_in*>(cur->ifa_addr);
+        char buf[INET_ADDRSTRLEN]{};
+        if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
+            std::string ip(buf);
+            if (isTailscaleCgnatIp(ip) && std::find(result.begin(), result.end(), ip) == result.end()) {
+                result.push_back(ip);
+            }
+        }
+    }
+    freeifaddrs(ifaddr);
+    return result;
+}
+
+std::vector<std::string> mergeEffectiveHostIps(const std::vector<std::string>& localIps, const std::string& embeddedTsIp) {
+    std::vector<std::string> merged = localIps;
+    if (!embeddedTsIp.empty() && isTailscaleCgnatIp(embeddedTsIp) &&
+        std::find(merged.begin(), merged.end(), embeddedTsIp) == merged.end()) {
+        merged.push_back(embeddedTsIp);
+    }
+    std::sort(merged.begin(), merged.end(), [](const std::string& a, const std::string& b) {
+        return ipv4Priority(a) < ipv4Priority(b);
+    });
+    return merged;
+}
+
+std::vector<std::string> pickPairingQrIps(const std::vector<std::string>& ips) {
+    std::vector<std::string> lan, ts, out;
+    for (const auto& ip : ips) {
+        if (isTailscaleCgnatIp(ip)) ts.push_back(ip);
+        else lan.push_back(ip);
+    }
+    if (!lan.empty()) {
+        for (size_t i = 0; i < lan.size() && i < 2; ++i) out.push_back(lan[i]);
+        if (!ts.empty()) out.push_back(ts[0]);
+    } else {
+        for (size_t i = 0; i < ts.size() && i < 2; ++i) out.push_back(ts[i]);
+    }
+    return out;
 }
 
 std::string ipv4ListToJson(const std::vector<std::string>& ips) {
@@ -331,6 +396,7 @@ ConfigStore::ConfigStore() {
         config_.server_name = jsonGetString(raw, "server_name");
         config_.pairing_pin = jsonGetString(raw, "pairing_pin");
         config_.paired_tokens = jsonGetStringArray(raw, "paired_tokens");
+        config_.tailscale_enabled = jsonGetBool(raw, "tailscale_enabled", false);
         loadedOk = !config_.host_id.empty() && !config_.pairing_pin.empty();
     }
 
@@ -361,7 +427,9 @@ void ConfigStore::saveLocked() {
         if (i > 0) ofs << ", ";
         ofs << "\"" << jsonEscape(config_.paired_tokens[i]) << "\"";
     }
-    ofs << "]\n}\n";
+    ofs << "],\n"
+        << "  \"tailscale_enabled\": " << (config_.tailscale_enabled ? "true" : "false") << "\n"
+        << "}\n";
     ofs.close();
     chmod(tmp.c_str(), 0600);
     std::error_code ec;
@@ -385,6 +453,18 @@ void ConfigStore::setOverrides(const std::string& nameOverride, const std::strin
         changed = true;
     }
     if (changed) saveLocked();
+}
+
+bool ConfigStore::isTailscaleEnabled() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return config_.tailscale_enabled;
+}
+
+void ConfigStore::setTailscaleEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (config_.tailscale_enabled == enabled) return;
+    config_.tailscale_enabled = enabled;
+    saveLocked();
 }
 
 bool ConfigStore::isAuthorized(const std::string& token) {

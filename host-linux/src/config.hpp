@@ -8,7 +8,7 @@
 
 namespace d2x {
 
-inline constexpr const char* DESK2XR_HOST_VERSION = "0.4.4";
+inline constexpr const char* DESK2XR_HOST_VERSION = "0.4.5";
 inline constexpr uint16_t DESK2XR_DEFAULT_TCP_PORT = 49152;
 inline constexpr uint16_t DESK2XR_DEFAULT_UDP_PORT = 49153;
 
@@ -18,6 +18,10 @@ uint64_t monotonicNs();
 std::string jsonEscape(const std::string& s);
 std::string urlEncodeQueryValue(const std::string& s);
 std::vector<std::string> getLocalIPv4Addresses();
+bool isTailscaleCgnatIp(const std::string& ip);
+std::vector<std::string> getOsTailscaleIPv4Addresses();
+std::vector<std::string> mergeEffectiveHostIps(const std::vector<std::string>& localIps, const std::string& embeddedTsIp);
+std::vector<std::string> pickPairingQrIps(const std::vector<std::string>& ips);
 std::string ipv4ListToJson(const std::vector<std::string>& ips);
 
 // Lightweight JSON value lookup for flat/simple request bodies
@@ -55,6 +59,7 @@ struct HostConfig {
     std::string server_name;
     std::string pairing_pin;
     std::vector<std::string> paired_tokens;
+    bool tailscale_enabled = false;
 };
 
 class ConfigStore {
@@ -81,6 +86,8 @@ public:
 
     Snapshot snapshot();
     void setOverrides(const std::string& nameOverride, const std::string& pinOverride);
+    bool isTailscaleEnabled();
+    void setTailscaleEnabled(bool enabled);
     bool isAuthorized(const std::string& token);
     PairResult attemptPair(const std::string& pin, const std::string& otk, const std::string& devName);
 

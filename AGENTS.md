@@ -38,20 +38,20 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
 - `host-windows/src/sys_bridge_win.hpp`, `secure_desktop_win.hpp` — Optional `Desk2XRHostService` Session-1 `SYSTEM` bridge & Winlogon transition/recovery state machine
 - `host-windows/src/updater_win.hpp` — WinHTTP `releases/latest` check + BCrypt SHA-256 verification + Inno Setup `/SILENT` auto-update
 - `host-windows/src/gui_win.hpp`, `i18n_win.hpp`, `text_json_win.hpp` — Win32 host tray/status window UI, 24-language localization, UTF-8/JSON helpers
-- `host-windows/src/usb_bridge.hpp`, `discovery.hpp` — `adb reverse` USB bridge & mDNS/LAN discovery
+- `host-windows/src/usb_bridge.hpp`, `discovery.hpp`, `tsbridge_win.hpp` — `adb reverse` USB bridge, mDNS/LAN discovery, and built-in `tsnet` sidecar supervisor
 - `host-windows/installer/desk2xr-host.iss` — Inno Setup 6 wizard (24 languages)
 
 ### macOS Host (`host-macos/`)
 - `host-macos/src/main.swift`, `HttpServer.swift`, `ConfigStore.swift` — Menu bar / daemon host, HTTP/REST & binary streaming server, `HostConfig` persistence
 - `host-macos/src/CapturePipeline.swift`, `VideoEncoder.swift`, `AudioPipeline.swift` — ScreenCaptureKit capture, VideoToolbox H.264/HEVC encoding, audio forwarding
-- `host-macos/src/InputInjector.swift`, `KbBridge.swift`, `UsbBridge.swift`, `Discovery.swift`, `Updater.swift` — Input injection, spatial keyboard bridge, `adb reverse`, mDNS discovery, update checks
+- `host-macos/src/InputInjector.swift`, `KbBridge.swift`, `UsbBridge.swift`, `TsBridgeSupervisor.swift`, `Discovery.swift`, `Updater.swift` — Input injection, spatial keyboard bridge, `adb reverse`, built-in `tsnet` sidecar supervisor, mDNS discovery, update checks
 - `host-macos/build_dmg.sh` — Builds `Desk2XRHost.app` and `Desk2XRHost-macOS-*.dmg`
 
 ### Linux Host (`host-linux/`)
 - `host-linux/src/main.cpp`, `self_test.cpp`, `watchdog.cpp`, `gui_linux.cpp` — Entry point (`--show-ui`, `--install`, `--uninstall`, `--watchdog`, `--self-test`), crash recovery watchdog, GTK4 pairing UI
 - `host-linux/src/mutter_backend.cpp` — GNOME Mutter `ScreenCast` (`RecordVirtual`), `DisplayConfig` (`layout-mode` 1/2, HiDPI scaling), `RemoteDesktop` input/touch/clipboard, blackout overlay
 - `host-linux/src/video_encoder.cpp`, `audio_pipeline.cpp`, `clipboard_sync.cpp` — FFmpeg H.264/HEVC (optional VAAPI/NVENC), pre-mute null-sink audio redirect & XR virtual mic, event-driven clipboard sync
-- `host-linux/src/http_server.cpp`, `discovery.cpp`, `input_crypto.cpp`, `wire_protocol.hpp`, `vk_keymap.hpp` — Proto v1/v2 AES-256-GCM server, dedicated `/input` TCP lane, ABR jitter guard, VK/Numpad/JIS keymap
+- `host-linux/src/http_server.cpp`, `discovery.cpp`, `tsbridge_linux.hpp`, `tsbridge_linux.cpp`, `input_crypto.cpp`, `wire_protocol.hpp`, `vk_keymap.hpp` — Proto v1/v2 AES-256-GCM server, dedicated `/input` TCP lane, built-in `tsnet` sidecar supervisor, ABR jitter guard, VK/Numpad/JIS keymap
 - `host-linux/src/gamepad_uinput.cpp`, `kb_bridge.cpp`, `uhid_adb.cpp`, `updater.cpp` — `/dev/uinput` Xbox 360 gamepad + rumble, `evdev` + ADB `shell hid -` spatial KVM, GitHub Releases updater
 - `host-linux/packaging/`, `host-linux/package.sh` — systemd user unit (`%t`), udev rules, desktop entry/icon, `.deb` and `.tar.gz` packaging
 
@@ -63,13 +63,14 @@ Guide for AI coding agents (Claude Code, Codex, Cursor, Antigravity, etc.) contr
 - `android-xr/app/src/main/java/com/k_root/desk2xr/DisplayCanvasView.kt` — Drag-and-drop monitor arrangement map
 - `android-xr/app/src/main/java/com/k_root/desk2xr/AndroidSettingsUi.kt`, `MonitorSettingsScreen.kt` — Monochrome two-pane settings & virtual monitor matrix
 - `android-xr/app/src/main/java/com/k_root/desk2xr/PcKeyboardImeService.kt`, `PcKeyboardBridge.kt` — Physical PC keyboard / IME crossover bridge
-- `android-xr/app/src/main/java/com/k_root/desk2xr/AudioBridge.kt`, `HostDiscovery.kt`, `Protocol.kt`, `StreamWireCodec.kt`, `MonitorControlPrefs.kt`, `HostDisplayProfileStore.kt`, `HostAppPresetStore.kt` — Audio playback/mic, dual USB/Wi-Fi probing, protocol & wire codecs, per-monitor/host/app-preset stores
-- `android-xr/app/src/main/java/com/k_root/desk2xr/AppI18n.kt`, `AppI18nModels.kt`, `AppI18nTranslations.kt` — 35-language UI strings split cleanly without large `data class` `copy$default` methods (avoiding Android DEX's 255-register limit)
+- `android-xr/app/src/main/java/com/k_root/desk2xr/AudioBridge.kt`, `HostDiscovery.kt`, `Desk2XRNet.kt`, `EmbeddedTailscaleManager.kt`, `Protocol.kt`, `StreamWireCodec.kt`, `MonitorControlPrefs.kt`, `HostDisplayProfileStore.kt`, `HostAppPresetStore.kt` — Audio playback/mic, dual USB/Wi-Fi probing, built-in `tsnet` routing & manager, protocol & wire codecs, per-monitor/host/app-preset stores
+- `android-xr/app/src/main/java/com/k_root/desk2xr/AppI18n.kt`, `AppI18nModels.kt`, `AppI18nTranslations.kt`, `AppI18nTailscaleTranslations.kt` — 35-language UI strings (including built-in Tailscale labels) split cleanly without large `data class` `copy$default` methods (avoiding Android DEX's 255-register limit)
 
 ### Docs, CI & Scripts
 - `agents/skills/*` & `.agents/skills.json` — Task-specific Agent Skills (`local-host-dev`, `release-and-privacy`); inspect their `SKILL.md` descriptions before local host builds/updates or release packaging
 - `README.md` & `docs/readme/README.*.md` — Keep top install quick-links and 3-step onboarding aligned when editing `README.md`
 - `scripts/Test-PrivacyCheck.ps1` — Mandatory PII/path/commit/binary check
+- `tsbridge/` (`internal/tscore/`, `cmd/desk2xr-tsbridge/`, `cmd/android-jni/`), `scripts/Stage-TsBridge.ps1`, `scripts/stage_tsbridge.sh`, `THIRD_PARTY_LICENSES.md` — Optional zero-VPN built-in Tailscale (`tsnet`, BSD-3-Clause) Go core, Windows/macOS/Linux host sidecar, 16 KB aligned Android `libdesk2xr_tsnet.so` library, cross-platform staging scripts, and third-party license notices
 - `scripts/Package-Release.ps1`, `scripts/Update-VirtualDisplayDriver.ps1` — Release packaging & MttVDD setup helpers
 - `.github/workflows/ci.yml` — CI builds Windows Host + Inno installer, Android XR Debug APK, macOS `.dmg`, and Linux `.deb`/`.tar.gz`
 

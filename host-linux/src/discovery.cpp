@@ -1,4 +1,5 @@
 #include "discovery.hpp"
+#include "tsbridge_linux.hpp"
 #include "config.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -264,7 +265,7 @@ void DiscoveryService::udpLoop() {
         std::string text(reinterpret_cast<char*>(buf), static_cast<size_t>(n));
         if (text.find("DESK2XR_DISCOVER") != std::string::npos) {
             auto cfg = ConfigStore::shared().snapshot().config;
-            auto addrs = getLocalIPv4Addresses();
+            auto addrs = mergeEffectiveHostIps(getLocalIPv4Addresses(), TsBridgeSupervisor::shared().activeTailscaleIp());
             std::string reply = "{\"id\":\"" + jsonEscape(cfg.host_id) + "\","
                                 "\"name\":\"" + jsonEscape(cfg.server_name) + "\","
                                 "\"port\":" + std::to_string(tcpPort_) + ","

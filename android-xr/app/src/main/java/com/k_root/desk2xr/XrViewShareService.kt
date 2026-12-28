@@ -347,9 +347,10 @@ class XrViewShareService : Service() {
         val gen = res.gen
 
         try {
-            val sock = Socket()
+            val sock = Desk2XRNet.connectTcp(hostIp, hostPort, 3000) { cs ->
+                res.socket = cs
+            }
             sock.tcpNoDelay = true
-            sock.connect(InetSocketAddress(hostIp, hostPort), 3000)
             sock.soTimeout = 5000
             res.socket = sock
 

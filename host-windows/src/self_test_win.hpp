@@ -27,6 +27,7 @@
 #include "capture.hpp"
 #include "encoder_nvenc.hpp"
 #include "discovery.hpp"
+#include "tsbridge_win.hpp"
 #include "display_ctrl.hpp"
 #include "vdd_config_win.hpp"
 #include "clipboard_win.hpp"
@@ -2249,12 +2250,32 @@ inline int run_self_test() {
     }
 
     {
+        const std::string fakeSecret = "0123456789abcdef0123456789abcdef";
+        std::string verified;
+        if (!TsBridgeSupervisor::verify_bridge_headers_static(fakeSecret, fakeSecret, "100.88.12.34", verified) ||
+            verified != "100.88.12.34") {
+            std::fprintf(stderr, "FAIL [tsbridge]: valid secret + CGNAT peer should pass\n");
+            return 83;
+        }
+        if (TsBridgeSupervisor::verify_bridge_headers_static(fakeSecret, "wrongsecret", "100.88.12.34", verified)) {
+            std::fprintf(stderr, "FAIL [tsbridge]: mismatched secret must fail\n");
+            return 84;
+        }
+        if (TsBridgeSupervisor::verify_bridge_headers_static(fakeSecret, fakeSecret, "198.51.100.5", verified)) {
+            std::fprintf(stderr, "FAIL [tsbridge]: non-CGNAT peer must fail\n");
+            return 85;
+        }
+        if (TsBridgeSupervisor::sanitize_hostname("My PC_01!") != "desk2xr-my-pc-01") {
+            std::fprintf(stderr, "FAIL [tsbridge]: sanitize_hostname mismatch: %s\n",
+                         TsBridgeSupervisor::sanitize_hostname("My PC_01!").c_str());
+            return 86;
+        }
         auto picked = pick_pairing_qr_ips({ "10.0.0.10", "10.0.1.20", "100.90.1.2" });
         if (picked.size() != 2 || picked[0] != "10.0.0.10" || picked[1] != "100.90.1.2") {
-            std::fprintf(stderr, "FAIL [PairingQrIps]: pick_pairing_qr_ips must keep top LAN + Tailscale IP\n");
+            std::fprintf(stderr, "FAIL [tsbridge]: pick_pairing_qr_ips must keep top LAN + Tailscale IP\n");
             return 87;
         }
-        std::printf("PASS [PairingQrIps]: QR LAN+Tailscale IP selection verified\n");
+        std::printf("PASS [tsbridge]: secret header verification, hostname sanitization, and QR LAN+Tailscale IP selection verified\n");
     }
 
     {
@@ -2694,6 +2715,67 @@ inline int run_self_test() {
             std::fprintf(stderr, "FAIL [DisplaySafetyWatchdog]: zeroAlive=%d zeroAnchor=%d zeroDisc=%d stalledStream=%d\n",
                          zeroAliveOk ? 1 : 0, zeroAnchorOk ? 1 : 0, zeroDiscOk ? 1 : 0, stalledStreamOk ? 1 : 0);
             return 95;
+        }
+
+        // Regression: deep-idle keepalive ACKs keep DisplaySafetyWatchdog healthy without false auto-lock,
+        // while still failing when frames/keepalives stop or client disconnects.
+        {
+            D2xFeedbackPayload fbFrame{};
+            fbFrame.rx_frames_delta = 1u;
+            D2xFeedbackPayload fbIdleAck{};
+            fbIdleAck.client_flags = D2X_FB_FLAG_IDLE_KEEPALIVE_ACK;
+            D2xFeedbackPayload fbEmpty{};
+            const bool ackHelperOk =
+                is_feedback_liveness_ack(fbFrame) &&
+                is_feedback_liveness_ack(fbIdleAck) &&
+                !is_feedback_liveness_ack(fbEmpty);
+
+            const int64_t tNow = 50000;
+            const bool activeFreshOk =
+                is_stream_healthy_for_display_safety(tNow, tNow - 200, 0, true, tNow - 300, 9000);
+            const bool activeStaleAckFailOk =
+                !is_stream_healthy_for_display_safety(tNow, tNow - 200, 0, true, tNow - 3500, 0);
+            const bool idleNewClientOk =
+                is_stream_healthy_for_display_safety(tNow, tNow - 20000, tNow - 1000, true, tNow - 900, 20000);
+            const bool idleLegacyAliveOk =
+                is_stream_healthy_for_display_safety(tNow, tNow - 20000, tNow - 1000, true, tNow - 19900, 3000);
+            const bool idleLegacyDiscFailOk =
+                !is_stream_healthy_for_display_safety(tNow, tNow - 20000, tNow - 1000, true, tNow - 19900, 9000);
+            const bool neverRealFrameFailOk =
+                !is_stream_healthy_for_display_safety(tNow, 0, tNow - 500, true, tNow - 400, 0);
+            const bool neverAckedV2FailOk =
+                !is_stream_healthy_for_display_safety(tNow, tNow - 500, tNow - 300, true, 0, 0);
+            const bool bothStoppedFailOk =
+                !is_stream_healthy_for_display_safety(tNow, tNow - 20000, tNow - 3000, true, tNow - 500, 0);
+
+            bool nudgeOk =
+                !detail::WinlogonCapturer::should_nudge_dxgi_wait_tick(-1) &&
+                !detail::WinlogonCapturer::should_nudge_dxgi_wait_tick(0) &&
+                !detail::WinlogonCapturer::should_nudge_dxgi_wait_tick(1) &&
+                !detail::WinlogonCapturer::should_nudge_dxgi_wait_tick(2) &&
+                detail::WinlogonCapturer::should_nudge_dxgi_wait_tick(3) &&
+                detail::WinlogonCapturer::should_nudge_dxgi_wait_tick(7) &&
+                detail::WinlogonCapturer::should_nudge_dxgi_wait_tick(11) &&
+                detail::WinlogonCapturer::should_nudge_dxgi_wait_tick(15) &&
+                detail::WinlogonCapturer::should_nudge_dxgi_wait_tick(24) &&
+                detail::WinlogonCapturer::should_nudge_dxgi_wait_tick(36);
+            for (int t = 16; t <= 23; ++t) {
+                if (detail::WinlogonCapturer::should_nudge_dxgi_wait_tick(t)) {
+                    nudgeOk = false;
+                }
+            }
+
+            if (!(ackHelperOk && activeFreshOk && activeStaleAckFailOk &&
+                  idleNewClientOk && idleLegacyAliveOk && idleLegacyDiscFailOk &&
+                  neverRealFrameFailOk && neverAckedV2FailOk && bothStoppedFailOk && nudgeOk)) {
+                std::fprintf(stderr, "FAIL [IdleKeepaliveSafetyAndWinlogonNudge]: ack=%d af=%d as=%d in=%d ila=%d ild=%d nr=%d na=%d bs=%d nudge=%d\n",
+                             ackHelperOk ? 1 : 0, activeFreshOk ? 1 : 0, activeStaleAckFailOk ? 1 : 0,
+                             idleNewClientOk ? 1 : 0, idleLegacyAliveOk ? 1 : 0, idleLegacyDiscFailOk ? 1 : 0,
+                             neverRealFrameFailOk ? 1 : 0, neverAckedV2FailOk ? 1 : 0, bothStoppedFailOk ? 1 : 0,
+                             nudgeOk ? 1 : 0);
+                return 124;
+            }
+            std::printf("PASS [IdleKeepaliveSafetyAndWinlogonNudge]: idle keepalive ACK liveness, legacy ping grace, and DXGI lock nudge verified\n");
         }
 
         // secure_desktop_active JSON serialization + KDV flag sanity

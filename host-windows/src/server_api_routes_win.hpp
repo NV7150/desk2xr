@@ -233,6 +233,36 @@ inline bool Desk2XRHostServer::handle_host_admin_route(
         return true;
     }
 
+    if (method == "GET" && path == "/api/tailscale/status") {
+        send_http_json(s, 200, "OK", m_tsBridge.status_json());
+        return true;
+    }
+
+    if (method == "POST" && path == "/api/tailscale/config") {
+        if (body.find("\"enabled\"") != std::string::npos) {
+            bool en = extract_json_bool(body, "enabled", tailscale_enabled());
+            set_tailscale_enabled(en);
+        }
+        std::string action = extract_json_string(body, "action");
+        std::string err;
+        std::string authUrl;
+        if (action == "login") {
+            if (!trigger_tailscale_login(authUrl, err)) {
+                send_http_json(s, 500, "Internal Server Error",
+                               "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+                return true;
+            }
+        } else if (action == "logout") {
+            if (!trigger_tailscale_logout(err)) {
+                send_http_json(s, 400, "Bad Request",
+                               "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+                return true;
+            }
+        }
+        send_http_json(s, 200, "OK", m_tsBridge.status_json());
+        return true;
+    }
+
     if (method == "GET" && path == "/api/host/logs") {
         int maxLines = std::atoi(get_query_param(target, "lines").c_str());
         if (maxLines <= 0) maxLines = 200;

@@ -645,6 +645,113 @@ internal fun LauncherActivity.rebuildAppSettingsPage(
                     rebuildAppSettingsPage(preserveNavigation = true)
                 }
             }
+            val tsStr = TailscaleI18n.s(this@rebuildAppSettingsPage)
+            val tsSnap = EmbeddedTailscaleManager.currentSnapshot
+            val tsSummary = when (tsSnap.mode) {
+                EmbeddedTailscaleManager.Mode.OS_ACTIVE ->
+                    AppI18n.fmt(tsStr.summaryOsActiveFmt, tsSnap.tailscaleIp)
+                EmbeddedTailscaleManager.Mode.STARTING -> tsStr.summaryStarting
+                EmbeddedTailscaleManager.Mode.NEEDS_LOGIN -> tsStr.summaryNeedLogin
+                EmbeddedTailscaleManager.Mode.RUNNING ->
+                    AppI18n.fmt(tsStr.summaryConnectedFmt, tsSnap.tailscaleIp)
+                EmbeddedTailscaleManager.Mode.UNAVAILABLE -> tsStr.summaryUnavailable
+                EmbeddedTailscaleManager.Mode.ERROR -> tsSnap.error.ifEmpty { tsStr.summaryOff }
+                EmbeddedTailscaleManager.Mode.OFF -> tsStr.summaryOff
+            }
+            pane.addSection(tsStr.secTitle) {
+                addSwitchRow(
+                    title = tsStr.enableTitle,
+                    summary = tsSummary,
+                    checked = EmbeddedTailscaleManager.isEnabled(this@rebuildAppSettingsPage),
+                    enabled = tsSnap.mode != EmbeddedTailscaleManager.Mode.UNAVAILABLE &&
+                        tsSnap.mode != EmbeddedTailscaleManager.Mode.OS_ACTIVE,
+                ) { next ->
+                    EmbeddedTailscaleManager.setEnabled(this@rebuildAppSettingsPage, next)
+                    rebuildAppSettingsPage(preserveNavigation = true)
+                }
+                if (tsSnap.mode == EmbeddedTailscaleManager.Mode.NEEDS_LOGIN) {
+                    val loginSummary = when {
+                        tsSnap.authUrl.isNotEmpty() -> "${tsStr.loginBtnSummary}\n${tsSnap.authUrl}"
+                        tsSnap.error.isNotEmpty() -> "${tsStr.loginBtnSummary}\n${tsSnap.error}"
+                        else -> tsStr.loginBtnSummary
+                    }
+                    addActionRow(
+                        title = tsStr.loginBtn,
+                        summary = loginSummary,
+                    ) {
+                        EmbeddedTailscaleManager.startLogin { url ->
+                            if (url.isNotEmpty()) {
+                                runOnUiThread {
+                                    openExternalBrowserUrl(Uri.parse(url))
+                                }
+                            }
+                        }
+                    }
+                }
+                if (tsSnap.mode == EmbeddedTailscaleManager.Mode.RUNNING) {
+                    addActionRow(
+                        title = tsStr.logoutBtn,
+                        summary = tsStr.logoutBtnSummary,
+                        destructive = true,
+                    ) {
+                        EmbeddedTailscaleManager.logout()
+                    }
+                }
+                val curHostTs = currentHost
+                val curTokTs = currentToken()
+                if (curHostTs != null && !curTokTs.isNullOrEmpty()) {
+                    val hTs = lastHostTailscaleStatus
+                    val hSummary = when {
+                        hTs == null || !hTs.ok -> "..."
+                        hTs.mode == "os_tailscale" -> AppI18n.fmt(tsStr.summaryOsActiveFmt, hTs.tailscaleIp)
+                        hTs.backendState == "Running" && hTs.tailscaleIp.isNotEmpty() ->
+                            AppI18n.fmt(tsStr.summaryConnectedFmt, hTs.tailscaleIp)
+                        hTs.backendState == "NeedsLogin" -> tsStr.summaryNeedLogin
+                        !hTs.enabled -> tsStr.summaryOff
+                        else -> hTs.backendState
+                    }
+                    addSwitchRow(
+                        title = tsStr.hostToggleTitle,
+                        summary = hSummary,
+                        checked = hTs?.enabled == true,
+                        enabled = hTs?.mode != "os_tailscale",
+                    ) { next ->
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                Desk2XRProtocol.configureHostTailscale(curHostTs.ip, curHostTs.port, curTokTs, enabled = next)
+                            }
+                            lastHostTailscaleStatus = res
+                            rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                    }
+                    if (hTs?.enabled == true && hTs.backendState == "NeedsLogin") {
+                        addActionRow(
+                            title = tsStr.hostLoginBtn,
+                            summary = tsStr.loginBtnSummary,
+                        ) {
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    Desk2XRProtocol.configureHostTailscale(curHostTs.ip, curHostTs.port, curTokTs, action = "login")
+                                }
+                                lastHostTailscaleStatus = res
+                                if (res.authUrl.isNotEmpty()) {
+                                    openExternalBrowserUrl(Uri.parse(res.authUrl))
+                                }
+                                rebuildAppSettingsPage(preserveNavigation = true)
+                            }
+                        }
+                    }
+                    if (lastHostTailscaleStatus == null) {
+                        scope.launch {
+                            val st = withContext(Dispatchers.IO) {
+                                Desk2XRProtocol.fetchHostTailscaleStatus(curHostTs.ip, curHostTs.port, curTokTs)
+                            }
+                            lastHostTailscaleStatus = st
+                            if (isAppSettingsOpen) rebuildAppSettingsPage(preserveNavigation = true)
+                        }
+                    }
+                }
+            }
             if (currentHost != null || lastConnectedIp.isNotEmpty()) {
                 val hKey = currentHostKey()
                 val hName = currentHost?.name ?: hKey

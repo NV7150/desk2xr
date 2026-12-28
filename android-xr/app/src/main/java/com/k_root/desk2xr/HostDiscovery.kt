@@ -696,10 +696,17 @@ object HostDiscovery {
         fun matchesSavedHost(h: DiscoveredHost?): DiscoveredHost? =
             h?.takeIf { host.hostId.startsWith("ip:") || it.hostId == host.hostId }
 
-        // Check USB loopback first so USB-connected hosts never launch unnecessary LAN/Tailscale probe sockets.
+        // Check USB loopback first so USB-connected hosts never launch unnecessary DERP/Tailscale dials to themselves.
         val usbHit = matchesSavedHost(probeUsbFast(host.hostId, host.port))
         if (usbHit != null) {
             return@withContext usbHit
+        }
+
+        val canDialTs = !EmbeddedTailscaleManager.shouldRouteEmbedded() || EmbeddedTailscaleManager.isEmbeddedRunning()
+        val dialableTsAddrs = if (canDialTs) {
+            tsAddrs.filterNot { EmbeddedTailscaleManager.isKnownOfflinePeerIp(it) }
+        } else {
+            emptyList()
         }
 
         coroutineScope {
@@ -708,9 +715,9 @@ object HostDiscovery {
                     Desk2XRProtocol.fetchHostInfoCancellable(addr, host.port, timeoutMs)
                 }
             }
-            val tsJobs = tsAddrs.map { addr ->
+            val tsJobs = dialableTsAddrs.map { addr ->
                 async {
-                    Desk2XRProtocol.fetchHostInfoCancellable(addr, host.port, maxOf(timeoutMs, 2500))
+                    Desk2XRProtocol.fetchHostInfoCancellable(addr, host.port, maxOf(timeoutMs, 4500))
                 }
             }
 
@@ -732,18 +739,58 @@ object HostDiscovery {
         savedHosts: List<SavedHost>,
         timeoutMs: Int = 650,
     ): List<DiscoveredHost> = withContext(Dispatchers.IO) {
-        if (savedHosts.isEmpty()) return@withContext emptyList()
-        coroutineScope {
-            savedHosts.map { sh ->
-                async { probeSavedHostFast(sh, timeoutMs) }
-            }.awaitAll()
-                .filterNotNull()
-                .distinctBy { it.hostId }
-                .sortedWith(
-                    compareBy<DiscoveredHost> { transportRank(it) }
-                        .thenBy { it.name.lowercase() }
-                )
+        val savedTsIps = savedHosts.flatMap { it.addresses }.filter { isTailscaleOrCgnatAddress(it) }.toSet()
+        val extraPeerIps = EmbeddedTailscaleManager.onlinePeerIps().filter { it !in savedTsIps }
+        if (savedHosts.isEmpty() && extraPeerIps.isEmpty()) return@withContext emptyList()
+        val merged = ConcurrentHashMap<String, DiscoveredHost>()
+        fun record(h: DiscoveredHost) {
+            merged.compute(h.hostId) { _, prev ->
+                if (prev == null) {
+                    h
+                } else {
+                    val preferNewIp = transportRank(h) < transportRank(prev)
+                    val bestIp = if (preferNewIp) h.ip else prev.ip
+                    val bestVia = if (preferNewIp) h.via else prev.via
+                    val bestUsb = prev.isUsbWired || h.isUsbWired
+                    val mergedAddrs = (listOf(bestIp) + prev.addresses + h.addresses).distinct()
+                    val bestVer = if (h.version.isNotEmpty()) h.version else prev.version
+                    val bestUpd = if (h.version.isNotEmpty() || h.updateStatus.updateAvailable) {
+                        h.updateStatus
+                    } else {
+                        prev.updateStatus
+                    }
+                    val bestCodec = h.recommendedCodec ?: prev.recommendedCodec
+                    prev.copy(
+                        ip = bestIp,
+                        name = if (h.name.isNotEmpty() && !h.name.startsWith("192.") && !h.name.startsWith("100.") && h.name != "127.0.0.1") h.name else prev.name,
+                        addresses = mergedAddrs,
+                        via = bestVia,
+                        isUsbWired = bestUsb,
+                        version = bestVer,
+                        updateStatus = bestUpd,
+                        recommendedCodec = bestCodec,
+                    )
+                }
+            }
         }
+        coroutineScope {
+            val savedJobs = savedHosts.map { sh ->
+                async { probeSavedHostFast(sh, timeoutMs)?.let(::record) }
+            }
+            val tsPeerJobs = extraPeerIps.map { pip ->
+                async {
+                    Desk2XRProtocol.fetchHostInfoCancellable(pip, Desk2XRProtocol.DEFAULT_TCP_PORT, 4500, via = "Tailscale")?.let(::record)
+                }
+            }
+            savedJobs.awaitAll()
+            tsPeerJobs.awaitAll()
+        }
+        val result = merged.values.sortedWith(
+            compareBy<DiscoveredHost> { transportRank(it) }
+                .thenBy { it.name.lowercase() }
+        )
+        android.util.Log.i("Desk2XRTsNet", "discover(savedOnly=true) found=${result.size} vias=${result.map { it.via }}")
+        result
     }
 
     suspend fun discoverAll(
@@ -832,9 +879,15 @@ object HostDiscovery {
                     savedHosts.map { sh ->
                         launch {
                             val (tsAddrs, lanAddrs) = sh.addresses.distinct().partition { isTailscaleOrCgnatAddress(it) }
-                            val tsJobs = tsAddrs.map { addr ->
+                            val canDialTs = !EmbeddedTailscaleManager.shouldRouteEmbedded() || EmbeddedTailscaleManager.isEmbeddedRunning()
+                            val dialableTsAddrs = if (canDialTs) {
+                                tsAddrs.filterNot { EmbeddedTailscaleManager.isKnownOfflinePeerIp(it) }
+                            } else {
+                                emptyList()
+                            }
+                            val tsJobs = dialableTsAddrs.map { addr ->
                                 async {
-                                    Desk2XRProtocol.fetchHostInfoCancellable(addr, sh.port, 2500)?.let { record(it) }
+                                    Desk2XRProtocol.fetchHostInfoCancellable(addr, sh.port, 4500)?.let { record(it) }
                                 }
                             }
                             if (tsJobs.isNotEmpty()) {
@@ -866,6 +919,19 @@ object HostDiscovery {
                     discoverViaMdns(context, 1100) { h -> record(h) }
                 }
 
+                // 2b. Embedded Tailscale peer auto-discovery (only peers not already probed via savedHosts)
+                val tsPeerJob = launch {
+                    val savedTsIps = savedHosts.flatMap { it.addresses }.filter { isTailscaleOrCgnatAddress(it) }.toSet()
+                    val extraPeerIps = EmbeddedTailscaleManager.onlinePeerIps().filter { it !in savedTsIps }
+                    if (extraPeerIps.isNotEmpty()) {
+                        extraPeerIps.map { pip ->
+                            async {
+                                Desk2XRProtocol.fetchHostInfoCancellable(pip, Desk2XRProtocol.DEFAULT_TCP_PORT, 4500, via = "Tailscale")?.let { record(it) }
+                            }
+                        }.awaitAll()
+                    }
+                }
+
                 // 3. Directed Subnet Broadcast + Multicast + Limited Broadcast UDP
                 val udpJob = launch {
                     discoverViaUdpBurst(1100) { h -> record(h) }
@@ -874,6 +940,7 @@ object HostDiscovery {
                 usbJob.join()
                 savedJob.join()
                 mdnsJob.join()
+                tsPeerJob.join()
                 udpJob.join()
             }
 
@@ -891,10 +958,12 @@ object HostDiscovery {
             }
         }
 
-        found.values.sortedWith(
+        val result = found.values.sortedWith(
             compareBy<DiscoveredHost> { transportRank(it) }
                 .thenBy { it.name.lowercase() }
         )
+        android.util.Log.i("Desk2XRTsNet", "discover(savedOnly=false) found=${result.size} vias=${result.map { it.via }}")
+        result
     }
 
     private suspend fun discoverViaMdns(

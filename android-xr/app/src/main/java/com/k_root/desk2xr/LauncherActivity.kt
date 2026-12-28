@@ -210,6 +210,7 @@ open class LauncherActivity : AppCompatActivity() {
     internal val quietSyncInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     internal val onlineScanInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     internal val pendingOnlineRescan = java.util.concurrent.atomic.AtomicBoolean(false)
+    internal val tailscaleMissGraceByHostId = HashMap<String, Int>()
     internal var lastSourcesSyncMs = 0L
     internal val restoringHostKeys = HashSet<String>()
     internal val autoKbAttemptedTransportIsUsb = HashMap<String, Boolean>()
@@ -258,6 +259,38 @@ open class LauncherActivity : AppCompatActivity() {
     internal val xrViewListener: () -> Unit = {
         updateXrViewControlUi()
         updateHostTabsUi()
+    }
+    internal var lastHostTailscaleStatus: Desk2XRProtocol.HostTailscaleStatus? = null
+    internal var lastEmbeddedTsMode: EmbeddedTailscaleManager.Mode = EmbeddedTailscaleManager.Mode.OFF
+    internal var lastEmbeddedOnlinePeers: Set<String> = emptySet()
+    internal val embeddedTsListener: (EmbeddedTailscaleManager.Snapshot) -> Unit = { snap ->
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            val becameRunning = snap.mode == EmbeddedTailscaleManager.Mode.RUNNING &&
+                lastEmbeddedTsMode != EmbeddedTailscaleManager.Mode.RUNNING
+            val curOnlinePeers = snap.peers.filter { it.online }.map { it.ip }.toSet()
+            val gainedPeers = snap.mode == EmbeddedTailscaleManager.Mode.RUNNING &&
+                (curOnlinePeers - lastEmbeddedOnlinePeers).isNotEmpty()
+            lastEmbeddedTsMode = snap.mode
+            lastEmbeddedOnlinePeers = if (snap.mode == EmbeddedTailscaleManager.Mode.RUNNING) {
+                curOnlinePeers
+            } else {
+                emptySet()
+            }
+            if (isAppSettingsOpen) {
+                rebuildAppSettingsPage(preserveNavigation = true)
+            }
+            if (becameRunning || gainedPeers) {
+                if (isCurrentHostConnected) {
+                    refreshOnlineHostsQuietly(
+                        includeSubnetSweep = false,
+                        unicastSavedOnly = true
+                    )
+                } else {
+                    autoDiscoverAndLoad()
+                }
+            }
+        }
     }
     internal val xrViewNotifPermLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
@@ -415,6 +448,8 @@ open class LauncherActivity : AppCompatActivity() {
         AudioBridge.addListener(audioListener)
         PcKeyboardBridge.addListener(pcKbListener)
         XrViewShareController.addListener(xrViewListener)
+        EmbeddedTailscaleManager.addListener(embeddedTsListener)
+        EmbeddedTailscaleManager.init(applicationContext)
         updateAudioControlUi()
         updatePcKbControlUi()
         updateXrViewControlUi()
@@ -955,6 +990,7 @@ open class LauncherActivity : AppCompatActivity() {
         AudioBridge.removeListener(audioListener)
         PcKeyboardBridge.removeListener(pcKbListener)
         XrViewShareController.removeListener(xrViewListener)
+        EmbeddedTailscaleManager.removeListener(embeddedTsListener)
         FullSpaceSessionController.removeSpaceListener(fullSpaceListener)
         FullSpaceSessionController.detachLauncher(this)
         XrDeveloperModeHelper.unregisterSettingsObserver(this, devModeObserver)

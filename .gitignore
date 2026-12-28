@@ -42,3 +42,8 @@ __pycache__/
 host-macos/build/
 host-linux/build/
 host-linux/dist/
+
+# Built-in Tailscale (tsnet) native artifacts
+android-xr/app/src/main/jniLibs/
+tsbridge/bin/
+*.so

@@ -94,12 +94,12 @@ inline void Desk2XRHostServer::udp_discovery_loop() {
                                 plain.size() == sizeof(D2xFeedbackPayload)) {
                                 D2xFeedbackPayload fb{};
                                 std::memcpy(&fb, plain.data(), sizeof(fb));
-                                if (fb.rx_frames_delta > 0) {
+                                if (is_feedback_liveness_ack(fb)) {
                                     int64_t ackNowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                         std::chrono::steady_clock::now().time_since_epoch()).count();
                                     target->lastClientFrameAckMs.store(ackNowMs, std::memory_order_relaxed);
                                 }
-                                if (target->abr) {
+                                if (fb.rx_frames_delta > 0u && target->abr) {
                                     target->abr->on_client_feedback(fb);
                                 }
                             } else if (u2h.chan == D2X_CHAN_DECK &&
@@ -291,7 +291,7 @@ inline void Desk2XRHostServer::udp_discovery_loop() {
         }
         buf[n] = '\0';
         if (std::string(buf).find("DESK2XR_DISCOVER") != std::string::npos) {
-            const auto& addrs = get_cached_disc_addrs();
+            auto addrs = merge_effective_host_ips(get_cached_disc_addrs(), m_tsBridge.active_tailscale_ip());
             std::ostringstream oss;
             oss << "{\"id\":\"" << json_escape(m_cfg.host_id) << "\","
                 << "\"name\":\"" << json_escape(m_cfg.server_name) << "\","

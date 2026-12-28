@@ -73,7 +73,15 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         discovery = disc
 
         let snap = ConfigStore.shared.snapshot()
-        let addrs = getLocalIPv4Addresses()
+        if !bindLoopbackOnly {
+            TsBridgeSupervisor.shared.start(
+                serverName: snap.config.server_name,
+                tcpPort: tcpPort,
+                udpPort: udpPort,
+                enabled: ConfigStore.shared.isTailscaleEnabled()
+            )
+        }
+        let addrs = mergeEffectiveHostIps(getLocalIPv4Addresses(), embeddedTsIp: TsBridgeSupervisor.shared.activeTailscaleIp())
         HostLogger.shared.info("[server] Desk2XR macOS Host v\(DESK2XR_HOST_VERSION) listening TCP \(tcpPort) / UDP \(udpPort)")
         HostLogger.shared.info("[server] Name=\"\(snap.config.server_name)\" | PIN=\(snap.config.pairing_pin) | IPs=\(addrs.joined(separator: ", "))")
         HostLogger.shared.info("[server] Permissions: ScreenCapture=\(CGPreflightScreenCaptureAccess()) Accessibility=\(AXIsProcessTrusted())")
@@ -94,6 +102,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
 
     func stop() {
         running = false
+        TsBridgeSupervisor.shared.stop()
         if listenFd >= 0 {
             Darwin.close(listenFd)
             listenFd = -1
@@ -163,10 +172,17 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             }
         }
         let contentLen = Int(headers["content-length"] ?? "0") ?? 0
+        var effectiveClientIp = clientIp
+        if clientIp == "127.0.0.1",
+           let tsSec = headers["x-desk2xr-tsbridge-secret"],
+           let tsPeer = headers["x-desk2xr-tsbridge-peer"],
+           let verifiedPeer = TsBridgeSupervisor.shared.verifyBridgeHeaders(secretHdr: tsSec, peerHdr: tsPeer) {
+            effectiveClientIp = verifiedPeer
+        }
 
         if method == "GET" && path == "/api/info" {
             let cfg = ConfigStore.shared.snapshot().config
-            let addrs = getLocalIPv4Addresses()
+            let addrs = mergeEffectiveHostIps(getLocalIPv4Addresses(), embeddedTsIp: TsBridgeSupervisor.shared.activeTailscaleIp())
             let recCodec = VideoStreamPipeline.supportsHevcMain10 ? "hevc10" : "hevc"
             let upd = HostUpdater.shared.snapshot()
             let json = "{\"id\":\"\(jsonEscape(cfg.host_id))\"," +
@@ -174,7 +190,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
                        upd.toJsonFields() + "," +
                        "\"port\":\(tcpPort)," +
                        "\"recommended_codec\":\"\(recCodec)\"," +
-                       "\"usb_wired\":\(clientIp == "127.0.0.1" ? "true" : "false")," +
+                       "\"usb_wired\":\(effectiveClientIp == "127.0.0.1" ? "true" : "false")," +
                        "\"addresses\":\(ipv4ListToJson(addrs))," +
                        "\"requires_pair\":true}"
             sendHttpJson(fd: fd, status: 200, reason: "OK", json: json)
@@ -192,17 +208,17 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             case .lockedOut:
                 sendHttpJson(fd: fd, status: 429, reason: "Too Many Requests", json: "{\"ok\":false,\"error\":\"too_many_attempts\"}")
             case .invalidPin:
-                HostLogger.shared.warn("[pair] from=\(clientIp) device=\"\(devName)\" -> REJECTED invalid_pin")
+                HostLogger.shared.warn("[pair] from=\(effectiveClientIp) device=\"\(devName)\" -> REJECTED invalid_pin")
                 sendHttpJson(fd: fd, status: 403, reason: "Forbidden", json: "{\"ok\":false,\"error\":\"invalid_pin\"}")
             case .success(let token, let hostId, let name):
-                let addrs = getLocalIPv4Addresses()
+                let addrs = mergeEffectiveHostIps(getLocalIPv4Addresses(), embeddedTsIp: TsBridgeSupervisor.shared.activeTailscaleIp())
                 let recCodec = VideoStreamPipeline.supportsHevcMain10 ? "hevc10" : "hevc"
-                HostLogger.shared.info("[pair] from=\(clientIp) device=\"\(devName)\" -> SUCCESS")
+                HostLogger.shared.info("[pair] from=\(effectiveClientIp) device=\"\(devName)\" -> SUCCESS")
                 let json = "{\"ok\":true," +
                            "\"token\":\"\(jsonEscape(token))\"," +
                            "\"id\":\"\(jsonEscape(hostId))\"," +
                            "\"name\":\"\(jsonEscape(name))\"," +
-                           "\"usb_wired\":\(clientIp == "127.0.0.1" ? "true" : "false")," +
+                           "\"usb_wired\":\(effectiveClientIp == "127.0.0.1" ? "true" : "false")," +
                            "\"vdd_available\":\(DisplayManager.shared.isVddAvailable ? "true" : "false")," +
                            "\"recommended_codec\":\"\(recCodec)\"," +
                            "\"addresses\":\(ipv4ListToJson(addrs))}"
@@ -213,7 +229,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
 
         let token = extractToken(headers: headers, target: target)
         guard ConfigStore.shared.isAuthorized(token: token) else {
-            HostLogger.shared.warn("[http] 401 \(method) \(path) from=\(clientIp)")
+            HostLogger.shared.warn("[http] 401 \(method) \(path) from=\(effectiveClientIp)")
             sendHttpJson(fd: fd, status: 401, reason: "Unauthorized", json: "{\"ok\":false,\"error\":\"unauthorized\"}")
             return
         }
@@ -229,6 +245,36 @@ final class Desk2XRHttpServer: @unchecked Sendable {
                        "\"clip_seq\":\(clip.seq),\"clip_kind\":\"\(jsonEscape(clip.kind))\"," +
                        "\"clip_hash\":\"\(jsonEscape(clip.hash))\",\"clip_files_bytes\":\(clip.filesBytes),\"clip_files_count\":\(clip.filesCount)}"
             sendHttpJson(fd: fd, status: 200, reason: "OK", json: json)
+            return
+        }
+
+        if method == "GET" && path == "/api/tailscale/status" {
+            sendHttpJson(fd: fd, status: 200, reason: "OK", json: TsBridgeSupervisor.shared.statusJson())
+            return
+        }
+
+        if method == "POST" && path == "/api/tailscale/config" {
+            let obj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+            if let enabledVal = obj["enabled"] as? Bool {
+                ConfigStore.shared.setTailscaleEnabled(enabledVal)
+                TsBridgeSupervisor.shared.setEnabled(enabledVal)
+            }
+            let action = (obj["action"] as? String) ?? ""
+            if action == "login" {
+                ConfigStore.shared.setTailscaleEnabled(true)
+                let res = TsBridgeSupervisor.shared.triggerLogin()
+                if !res.ok {
+                    sendHttpJson(fd: fd, status: 400, reason: "Bad Request", json: "{\"ok\":false,\"error\":\"\(jsonEscape(res.error))\"}")
+                    return
+                }
+            } else if action == "logout" {
+                let res = TsBridgeSupervisor.shared.triggerLogout()
+                if !res.ok {
+                    sendHttpJson(fd: fd, status: 400, reason: "Bad Request", json: "{\"ok\":false,\"error\":\"\(jsonEscape(res.error))\"}")
+                    return
+                }
+            }
+            sendHttpJson(fd: fd, status: 200, reason: "OK", json: TsBridgeSupervisor.shared.statusJson())
             return
         }
 
@@ -667,7 +713,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
 
         if method == "GET" && path == "/kb_bridge" {
             let kbId = UUID()
-            let kb = KbBridgeSession(fd: fd, clientIp: clientIp)
+            let kb = KbBridgeSession(fd: fd, clientIp: effectiveClientIp)
             sessionsLock.lock()
             activeStopClosures[kbId] = { kb.stop() }
             sessionsLock.unlock()
@@ -679,12 +725,12 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         }
 
         if method == "GET" && path == "/audio" {
-            handleAudioSession(fd: fd, target: target, clientIp: clientIp)
+            handleAudioSession(fd: fd, target: target, clientIp: effectiveClientIp)
             return
         }
 
         if method == "GET" && path == "/xr_view" {
-            XrMediaHubMac.shared.handlePushSession(fd: fd, target: target, headers: headers, clientIp: clientIp)
+            XrMediaHubMac.shared.handlePushSession(fd: fd, target: target, headers: headers, clientIp: effectiveClientIp)
             return
         }
 
@@ -715,7 +761,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             let reqAesGcm = encHdr.contains("aes256gcm")
             let protoHdr = headers["x-desk2xr-proto"] ?? ""
             let reqProtoV2 = (Int(protoHdr.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) >= 2
-            handleInputSession(fd: fd, target: target, clientIp: clientIp, authToken: token, reqAesGcm: reqAesGcm, reqProtoV2: reqProtoV2)
+            handleInputSession(fd: fd, target: target, clientIp: effectiveClientIp, authToken: token, reqAesGcm: reqAesGcm, reqProtoV2: reqProtoV2)
             return
         }
 
@@ -724,7 +770,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
             let reqAesGcm = encHdr.contains("aes256gcm")
             let protoHdr = headers["x-desk2xr-proto"] ?? ""
             let reqProtoV2 = (Int(protoHdr.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) >= 2
-            handleStreamSession(fd: fd, target: target, clientIp: clientIp, authToken: token, reqAesGcm: reqAesGcm, reqProtoV2: reqProtoV2)
+            handleStreamSession(fd: fd, target: target, clientIp: effectiveClientIp, authToken: token, reqAesGcm: reqAesGcm, reqProtoV2: reqProtoV2)
             return
         }
 
@@ -1101,7 +1147,7 @@ final class Desk2XRHttpServer: @unchecked Sendable {
         }
 
         let isUsb = (clientIp == "127.0.0.1" || clientIp == "::1")
-        let isTailscale = clientIp.hasPrefix("100.")
+        let isTailscale = isTailscaleCgnatIp(clientIp)
         let abr = StreamAbrController(initialBps: brReq, isUsb: isUsb, isTailscale: isTailscale)
 
         let sendLock = NSLock()

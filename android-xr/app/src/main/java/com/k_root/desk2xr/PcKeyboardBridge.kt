@@ -710,8 +710,9 @@ object PcKeyboardBridge {
             var hbThread: Thread? = null
             var wrThread: Thread? = null
             try {
-                val s = Socket()
-                s.connect(InetSocketAddress(currentIp, currentPort), 5000)
+                val s = Desk2XRNet.connectTcp(currentIp, currentPort, 5000) { cs ->
+                    activeSock = cs
+                }
                 s.tcpNoDelay = true
                 s.soTimeout = 7000
                 sock = s

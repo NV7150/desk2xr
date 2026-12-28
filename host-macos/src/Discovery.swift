@@ -367,7 +367,7 @@ final class DiscoveryService: NSObject, NetServiceDelegate, @unchecked Sendable 
 
                 if let text = String(bytes: buf[0..<n], encoding: .utf8), text.contains("DESK2XR_DISCOVER") {
                     let cfg = ConfigStore.shared.snapshot().config
-                    let addrs = getLocalIPv4Addresses()
+                    let addrs = mergeEffectiveHostIps(getLocalIPv4Addresses(), embeddedTsIp: TsBridgeSupervisor.shared.activeTailscaleIp())
                     let reply = "{\"id\":\"\(jsonEscape(cfg.host_id))\"," +
                                 "\"name\":\"\(jsonEscape(cfg.server_name))\"," +
                                 "\"port\":\(self.tcpPort)," +

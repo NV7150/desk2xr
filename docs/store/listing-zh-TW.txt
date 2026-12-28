@@ -9,11 +9,12 @@ https://github.com/Torch-Katsuragi/desk2xr/releases/latest
 3. 點選螢幕縮圖或整合工作列中的圖示即可開啟空間視窗，後續會自動重新連線。
 
 連線方式（Wi-Fi / Tailscale / USB 有線）：
-- Wi-Fi / 區網 / Tailscale：支援自適應位元率無線串流。
+- Wi-Fi / 區網 / Tailscale：支援自適應位元率無線串流（四平台支援可選內建免 VPN Tailscale，預設關閉）。
 - USB 有線：自動建立 adb reverse 有線橋接（超低延遲、無 Wi-Fi 環境也能運作，無須另裝 ADB）。
 - 無縫切換：使用中插拔 USB 連接線不會關閉現有視窗。
 
-主要功能（v0.4.4）：
+主要功能（v0.4.5）：
+- 四平台內建免 VPN Tailscale：於 Windows、macOS、Ubuntu Linux 主機與 Android XR 內建使用者空間 Tailscale（tsnet），無需另裝 VPN App 或 VpnService 權限，系統 Tailscale 啟用時自動禮讓且零遙測。
 - Home Space 並存與可選 Full Space 座艙：支援雙層配置預設、6DoF 整體移動、跟隨模式與平滑轉頭透視（最大 12.5% 透明度，停止後保留 1.0 秒）。
 - App Window 模式與 3 OS 啟動器：整合 Windows 工作列、macOS Dock（彈出合成）與 Ubuntu Linux Mutter/GNOME 最愛（Wayland CSD 裁切），支援去重、懸停縮圖（× 關閉）、無 VDD 預設 Apps 分頁、Full Space 等比縮放、跳躍清單、GPU 疊加層、rcWork 限制與重連/解鎖後 AR 專用及自動關閉螢幕復原。
 - 三系統空間 KVM：一組鍵鼠無縫操控 Windows、macOS、Ubuntu 與原生 XR 應用程式，支援跨系統複製貼上文字、圖片與檔案。

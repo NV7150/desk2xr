@@ -9,11 +9,12 @@ https://github.com/Torch-Katsuragi/desk2xr/releases/latest
 3. Tap any monitor thumbnail or app icon in the unified taskbar to spawn crisp spatial windows. Future sessions reconnect automatically.
 
 Connectivity (Wi-Fi, Tailscale & USB Wired):
-- Wi-Fi / LAN / Tailscale: Wireless streaming across your local network or Tailscale VPN with adaptive bitrate.
+- Wi-Fi / LAN / Tailscale: Adaptive bitrate streaming (optional built-in zero-VPN Tailscale on 4 OSes, off by default).
 - USB Wired: Automatic adb reverse bridge (ultra-low latency, works even without Wi-Fi) with no separate ADB install required on Windows.
 - Seamless Handover: Plug or unplug USB mid-session without closing your floating windows.
 
-Key Features (v0.4.4):
+Key Features (v0.4.5):
+- Built-in Zero-VPN Tailscale (4 OSes): Optional embedded tsnet (BSD-3-Clause) on Windows, macOS, Ubuntu & Android XR — no VPN app or VpnService needed, auto-yields to OS Tailscale, zero telemetry.
 - Home Space Coexistence + Optional Full Space Cockpit: Keep PC screens alongside native XR apps, or toggle into Full Space with two-layer presets, customizable palm gesture bar, Spatial Pose v2, hand-tracking auto-recovery, XR preset menu, 6DoF group movement, follow mode, and smoothed head-turn passthrough (12.5% max transparency, 1.0s hold).
 - App Window Mode & 3-OS Launcher: Unified icon grid for Windows taskbar, macOS Dock (popup compositing), and Ubuntu Linux Mutter/GNOME Favorites (Wayland CSD crop) with deduplication, hover thumbnails (x), Jump Lists, GPU overlays, no-VDD Apps default, aspect-preserving Full Space resize, background video anti-occlusion, notifications, BT keyboard grab, Win11 IME overlay, rcWork clamp, and reliable AR-Only/blackout recovery.
 - Multi-OS Spatial KVM: Steer Windows 11, macOS, Ubuntu Linux, and native XR apps from one keyboard and mouse with two-way text, image, and file copy-paste.

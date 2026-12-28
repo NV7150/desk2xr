@@ -42,6 +42,7 @@ struct HostConfig {
     std::string ui_lang = "auto";
     bool allow_lock_screen_input = true;
     bool relay_notifications = true;
+    bool tailscale_enabled = false;
     std::vector<std::string> paired_tokens;
     std::string media_hub_token;
     uint16_t media_hub_port = 49164u;
@@ -144,6 +145,7 @@ inline std::string format_host_config_json(const HostConfig& cfg) {
         << "  \"ui_lang\": \"" << json_escape(cfg.ui_lang.empty() ? "auto" : cfg.ui_lang) << "\",\n"
         << "  \"allow_lock_screen_input\": " << (cfg.allow_lock_screen_input ? "true" : "false") << ",\n"
         << "  \"relay_notifications\": " << (cfg.relay_notifications ? "true" : "false") << ",\n"
+        << "  \"tailscale_enabled\": " << (cfg.tailscale_enabled ? "true" : "false") << ",\n"
         << "  \"paired_tokens\": [";
     for (size_t i = 0; i < cfg.paired_tokens.size(); ++i) {
         if (i > 0) oss << ", ";
@@ -221,6 +223,7 @@ inline HostConfig load_or_init_config(const std::string& path, const std::string
         if (!lang.empty()) cfg.ui_lang = lang;
         cfg.allow_lock_screen_input = extract_json_bool(existingContent, "allow_lock_screen_input", true);
         cfg.relay_notifications = extract_json_bool(existingContent, "relay_notifications", true);
+        cfg.tailscale_enabled = extract_json_bool(existingContent, "tailscale_enabled", false);
         std::string mtok = extract_json_str_val(existingContent, "media_hub_token");
         if (mtok.size() >= 16) cfg.media_hub_token = mtok;
         int mport = extract_json_int(existingContent, "media_hub_port", 49164);

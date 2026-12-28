@@ -85,10 +85,12 @@ internal fun StreamPanelSession.startStreamLoop() {
             var shouldCloseWindow = false
             var sessionDecodedFrames = 0
             try {
-                val s = Socket()
-                try { s.sendBufferSize = 32768 } catch (_: Exception) {}
-                val connectTimeoutMs = if (consecutiveFailures > 0 || hostAnnouncedShutdown) 1800 else 5000
-                s.connect(InetSocketAddress(hostIp, hostPort), connectTimeoutMs)
+                val isTailscaleStream = Desk2XRNet.shouldRouteViaEmbedded(hostIp) || HostDiscovery.isTailscaleOrCgnatAddress(hostIp)
+                val connectTimeoutMs = if (isTailscaleStream) 7000 else if (consecutiveFailures > 0 || hostAnnouncedShutdown) 1800 else 5000
+                val s = Desk2XRNet.connectTcp(hostIp, hostPort, connectTimeoutMs) { cs ->
+                    try { cs.sendBufferSize = 32768 } catch (_: Exception) {}
+                    streamSocket = cs
+                }
                 s.tcpNoDelay = true
                 s.soTimeout = 12000
                 sock = s
@@ -223,18 +225,21 @@ internal fun StreamPanelSession.startStreamLoop() {
                     val v2UdpSeqByChan = IntArray(Desk2XRProtocol.CHAN_COUNT) { 1 }
                     val v2UdpGamepadSeq = AtomicInteger(1)
                     val v2TcpSeqByChan = LongArray(Desk2XRProtocol.CHAN_COUNT) { 1L }
-                    val udpTargetAddr = if (!isUsbNow && udpInputPort > 0 && udpInputKey != 0L) {
-                        try { InetAddress.getByName(hostIp) } catch (_: Exception) { null }
+                    val udpEndpoint = if (!isUsbNow && udpInputPort > 0 && udpInputKey != 0L) {
+                        Desk2XRNet.resolveUdpEndpoint(hostIp, udpInputPort)
                     } else {
                         null
                     }
+                    val udpTargetAddr = udpEndpoint?.first
+                    val effectiveUdpPort = udpEndpoint?.second ?: udpInputPort
                     val udpCryptoSeq = AtomicInteger(1)
                     val udpVerified = AtomicBoolean(false)
-                    if (udpTargetAddr != null && udpInputPort > 0 && udpInputKey != 0L) {
+                    if (udpTargetAddr != null && effectiveUdpPort > 0 && udpInputKey != 0L) {
                         Thread({
                             var probeSock: DatagramSocket? = null
                             try {
-                                probeSock = DatagramSocket().apply { soTimeout = 250 }
+                                val udpProbeTimeoutMs = if (Desk2XRNet.shouldRouteViaEmbedded(hostIp) || HostDiscovery.isTailscaleOrCgnatAddress(hostIp)) 650 else 250
+                                probeSock = DatagramSocket().apply { soTimeout = udpProbeTimeoutMs }
                                 val pingKdi = Desk2XRProtocol.buildKdiPacket(0, 0, 0f, 0f)
                                 val recvBuf = ByteArray(16)
                                 for (attempt in 0 until 3) {
@@ -249,7 +254,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                                     } else {
                                         Desk2XRProtocol.buildKuiPacket(udpInputKey, 0, pingKdi)
                                     }
-                                    probeSock.send(DatagramPacket(pingBytes, pingBytes.size, udpTargetAddr, udpInputPort))
+                                    probeSock.send(DatagramPacket(pingBytes, pingBytes.size, udpTargetAddr, effectiveUdpPort))
                                     val ackPkt = DatagramPacket(recvBuf, recvBuf.size)
                                     try {
                                         probeSock.receive(ackPkt)
@@ -257,7 +262,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                                             String(ackPkt.data, 0, 6, Charsets.US_ASCII) == "KUI1OK"
                                         ) {
                                             udpVerified.set(true)
-                                            android.util.Log.i("Desk2XR", "UDP input fast-path verified [$hostIp:$udpInputPort enc=${inputAesKey != null}]")
+                                            android.util.Log.i("Desk2XR", "UDP input fast-path verified [$hostIp:$effectiveUdpPort enc=${inputAesKey != null}]")
                                             break
                                         }
                                     } catch (_: SocketTimeoutException) {
@@ -273,7 +278,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                     localSendThread = Thread {
                         try { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) } catch (_: Exception) {}
                         var udpSock: DatagramSocket? = null
-                        if (udpTargetAddr != null && udpInputPort > 0 && udpInputKey != 0L) {
+                        if (udpTargetAddr != null && effectiveUdpPort > 0 && udpInputKey != 0L) {
                             try { udpSock = DatagramSocket() } catch (_: Exception) {}
                         }
                         if (udpSock != null && udpTargetAddr != null && gamepadC2hKey != null) {
@@ -292,7 +297,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                                         seq,
                                         gpPayload,
                                     )
-                                    fastSock.send(DatagramPacket(pkt2, pkt2.size, udpTargetAddr, udpInputPort))
+                                    fastSock.send(DatagramPacket(pkt2, pkt2.size, udpTargetAddr, effectiveUdpPort))
                                     true
                                 } catch (_: Exception) {
                                     false
@@ -306,13 +311,15 @@ internal fun StreamPanelSession.startStreamLoop() {
                         var c2hDeckKey = deckKey
                         var c2hGamepadKey = gamepadC2hKey
                         var c2hControlKey = controlC2hKey
-                        if (isUsbNow && tcpInputSupported && udpInputKey != 0L) {
+                        val viaEmbeddedTs = Desk2XRNet.shouldRouteViaEmbedded(hostIp)
+                        val auxLaneLabel = if (isUsbNow) "USB" else "Tailscale"
+                        if ((isUsbNow || viaEmbeddedTs) && tcpInputSupported && udpInputKey != 0L) {
                             try {
-                                val aux = Socket()
-                                try { aux.sendBufferSize = 32768 } catch (_: Exception) {}
-                                aux.connect(InetSocketAddress(hostIp, hostPort), 800)
+                                val aux = Desk2XRNet.connectTcp(hostIp, hostPort, if (isUsbNow) 800 else 3000) { cs ->
+                                    try { cs.sendBufferSize = 32768 } catch (_: Exception) {}
+                                }
                                 aux.tcpNoDelay = true
-                                aux.soTimeout = 2000
+                                aux.soTimeout = if (isUsbNow) 2000 else 4000
                                 val keyHex = java.lang.Long.toUnsignedString(udpInputKey, 16).padStart(16, '0')
                                 val auxReq = (
                                     "GET /input?key=$keyHex&token=$encTok HTTP/1.1\r\n" +
@@ -366,7 +373,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                                             c2hControlKey = auxV2Keys.getOrNull(Desk2XRProtocol.CHAN_CONTROL)
                                         }
                                     }
-                                    android.util.Log.i("Desk2XR", "Dedicated USB TCP input lane attached [$hostIp:$hostPort]")
+                                    android.util.Log.i("Desk2XR", "Dedicated $auxLaneLabel TCP input lane attached [$hostIp:$hostPort]")
                                 } else {
                                     try { aux.close() } catch (_: Exception) {}
                                 }
@@ -389,7 +396,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                             } catch (ioe: Exception) {
                                 val failedAux = auxInputSock
                                 if (failedAux != null && c2hOut !== out) {
-                                    android.util.Log.w("Desk2XR", "Dedicated USB input lane failed (${ioe.message}); falling back to primary stream socket")
+                                    android.util.Log.w("Desk2XR", "Dedicated $auxLaneLabel input lane failed (${ioe.message}); falling back to primary stream socket")
                                     auxInputSock = null
                                     try { failedAux.close() } catch (_: Exception) {}
                                     c2hOut = out
@@ -449,7 +456,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                                             seq,
                                             gpPayload,
                                         )
-                                        udpSock.send(DatagramPacket(pkt2, pkt2.size, udpTargetAddr, udpInputPort))
+                                        udpSock.send(DatagramPacket(pkt2, pkt2.size, udpTargetAddr, effectiveUdpPort))
                                         continue
                                     } catch (_: Exception) {
                                     }
@@ -486,7 +493,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                                             seq,
                                             fbUdp,
                                         )
-                                        udpSock.send(DatagramPacket(pkt2, pkt2.size, udpTargetAddr, udpInputPort))
+                                        udpSock.send(DatagramPacket(pkt2, pkt2.size, udpTargetAddr, effectiveUdpPort))
                                     } catch (_: Exception) {
                                     }
                                 }
@@ -613,7 +620,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                                                 udpPlainSeq++
                                                 Desk2XRProtocol.buildKuiPacket(udpInputKey, udpPlainSeq, udpPkt, kuiBuf)
                                             }
-                                            udpSock.send(DatagramPacket(udpBytes, udpBytes.size, udpTargetAddr, udpInputPort))
+                                            udpSock.send(DatagramPacket(udpBytes, udpBytes.size, udpTargetAddr, effectiveUdpPort))
                                             continue
                                         } catch (_: Exception) {
                                         }
@@ -667,6 +674,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                     var fbAccumFrames = 0
                     var fbHighestFrameId = 0
                     var fbLastSentMs = System.currentTimeMillis()
+                    var fbEverSent = false
                     val owdRingT = DoubleArray(32)
                     val owdRingY = DoubleArray(32)
                     var owdRingCount = 0
@@ -837,6 +845,30 @@ internal fun StreamPanelSession.startStreamLoop() {
                                         msgType == Desk2XRProtocol.TYPE_CTRL_IDLE_KEEPALIVE
                                     ) {
                                         refreshIdleStatsIfDue()
+                                        if (negotiatedProtoV2 && fbKey != null && sessionDecoderReady) {
+                                            val kaNowMs = System.currentTimeMillis()
+                                            val qDepth = inFlightDecFrames.get().coerceAtLeast(0)
+                                            val cFlags = (if (qDepth >= 4) Desk2XRProtocol.FB_FLAG_DECODER_BACKLOG else 0) or
+                                                Desk2XRProtocol.FB_FLAG_IDLE_KEEPALIVE_ACK
+                                            val fbBytes = Desk2XRProtocol.buildFeedbackPayload(
+                                                highestFrameId = fbHighestFrameId,
+                                                rxBytesDelta = fbAccumBytes,
+                                                rxFramesDelta = fbAccumFrames,
+                                                decodeAvgUsDiv10 = 0,
+                                                owdSlopeUsPerS = 0,
+                                                decodeQueueDepth = qDepth,
+                                                clientFlags = cFlags,
+                                                intervalMs = (kaNowMs - fbLastSentMs).coerceIn(1L, 60_000L).toInt(),
+                                            )
+                                            pendingTcpFeedback.set(fbBytes)
+                                            if (sendQueue.isEmpty()) {
+                                                sendQueue.offer(ByteArray(0))
+                                            }
+                                            fbAccumBytes = 0
+                                            fbAccumFrames = 0
+                                            fbLastSentMs = kaNowMs
+                                            fbEverSent = true
+                                        }
                                     }
                                 }
                             }
@@ -1042,7 +1074,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                             if (owdRingCount < 32) owdRingCount++
 
                             val fbDtMs = nowMs - fbLastSentMs
-                            if (fbDtMs >= 120L) {
+                            if (!fbEverSent || fbDtMs >= 120L) {
                                 var slopeUsPerS = 0
                                 if (owdRingCount >= 6) {
                                     var sumT = 0.0
@@ -1068,7 +1100,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                                     if (decCount > 0) (decAccumNs / 1000L) / decCount else 0L
                                 }
                                 val qDepth = inFlightDecFrames.get().coerceAtLeast(0)
-                                val cFlags = if (qDepth >= 4) 2 else 0
+                                val cFlags = if (qDepth >= 4) Desk2XRProtocol.FB_FLAG_DECODER_BACKLOG else 0
                                 val fbBytes = Desk2XRProtocol.buildFeedbackPayload(
                                     highestFrameId = fbHighestFrameId,
                                     rxBytesDelta = fbAccumBytes,
@@ -1090,6 +1122,7 @@ internal fun StreamPanelSession.startStreamLoop() {
                                 fbAccumBytes = 0
                                 fbAccumFrames = 0
                                 fbLastSentMs = nowMs
+                                fbEverSent = true
                             }
                         }
                         if (nowMs - statLastMs >= 1000) {

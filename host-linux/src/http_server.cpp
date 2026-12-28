@@ -2,6 +2,7 @@
 #include "audio_pipeline.hpp"
 #include "clipboard_sync.hpp"
 #include "config.hpp"
+#include "tsbridge_linux.hpp"
 #include "gamepad_uinput.hpp"
 #include "input_crypto.hpp"
 #include "kb_bridge.hpp"
@@ -295,7 +296,7 @@ void processV2Plain(
 
 std::string makePairingQrUrl(uint16_t port) {
     auto snap = ConfigStore::shared().snapshot();
-    auto ipsVec = getLocalIPv4Addresses();
+    auto ipsVec = pickPairingQrIps(mergeEffectiveHostIps(getLocalIPv4Addresses(), TsBridgeSupervisor::shared().activeTailscaleIp()));
     std::string ips;
     for (size_t i = 0; i < ipsVec.size(); ++i) {
         if (i > 0) ips += ",";
@@ -421,7 +422,13 @@ bool Desk2XRHttpServer::start(uint16_t preferredPort) {
     HostUpdater::shared().startBackgroundChecker();
 
     auto snap = ConfigStore::shared().snapshot();
-    auto addrs = getLocalIPv4Addresses();
+    TsBridgeSupervisor::shared().start(
+        snap.config.server_name,
+        tcpPort_,
+        udpPort_,
+        ConfigStore::shared().isTailscaleEnabled()
+    );
+    auto addrs = mergeEffectiveHostIps(getLocalIPv4Addresses(), TsBridgeSupervisor::shared().activeTailscaleIp());
     std::string ipJoined;
     for (size_t i = 0; i < addrs.size(); ++i) {
         if (i > 0) ipJoined += ", ";
@@ -438,6 +445,7 @@ bool Desk2XRHttpServer::start(uint16_t preferredPort) {
 
 void Desk2XRHttpServer::stop() {
     bool was = running_.exchange(false);
+    TsBridgeSupervisor::shared().stop();
     XrMediaHubLinux::shared().stopActiveStream();
     XrMediaHubLinux::shared().stopMediaHttpServer();
     if (listenFd_ >= 0) {
@@ -548,10 +556,20 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
     if (auto it = headers.find("content-length"); it != headers.end()) {
         contentLen = static_cast<size_t>(std::strtoull(it->second.c_str(), nullptr, 10));
     }
+    if (clientIp == "127.0.0.1") {
+        auto itSec = headers.find("x-desk2xr-tsbridge-secret");
+        auto itPeer = headers.find("x-desk2xr-tsbridge-peer");
+        if (itSec != headers.end() && itPeer != headers.end()) {
+            std::string verifiedPeer;
+            if (TsBridgeSupervisor::shared().verifyBridgeHeaders(itSec->second, itPeer->second, verifiedPeer)) {
+                clientIp = verifiedPeer;
+            }
+        }
+    }
 
     if (method == "GET" && path == "/api/info") {
         auto cfg = ConfigStore::shared().snapshot().config;
-        auto addrs = getLocalIPv4Addresses();
+        auto addrs = mergeEffectiveHostIps(getLocalIPv4Addresses(), TsBridgeSupervisor::shared().activeTailscaleIp());
         auto upd = HostUpdater::shared().snapshot();
         std::string json = "{\"id\":\"" + jsonEscape(cfg.host_id) + "\","
                            "\"name\":\"" + jsonEscape(cfg.server_name) + "\"," +
@@ -585,7 +603,7 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
             HostLogger::shared().warn("[pair] from=" + clientIp + " device=\"" + devName + "\" -> REJECTED invalid_pin");
             sendHttpJson(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_pin\"}");
         } else {
-            auto addrs = getLocalIPv4Addresses();
+            auto addrs = mergeEffectiveHostIps(getLocalIPv4Addresses(), TsBridgeSupervisor::shared().activeTailscaleIp());
             HostLogger::shared().info("[pair] from=" + clientIp + " device=\"" + devName + "\" -> SUCCESS");
             std::string json = "{\"ok\":true,"
                                "\"token\":\"" + jsonEscape(res.token) + "\","
@@ -614,6 +632,36 @@ void Desk2XRHttpServer::handleClient(int fd, std::string clientIp) {
                    : (path == "/api/clipboard") ? (24ULL * 1024 * 1024) : 65536ULL;
     std::vector<uint8_t> bodyData = contentLen > 0 ? readRemainingBody(fd, initialBody, std::min(contentLen, maxBody)) : std::vector<uint8_t>{};
     std::string bodyStr(bodyData.begin(), bodyData.end());
+
+    if (method == "GET" && path == "/api/tailscale/status") {
+        sendHttpJson(fd, 200, "OK", TsBridgeSupervisor::shared().statusJson());
+        return;
+    }
+
+    if (method == "POST" && path == "/api/tailscale/config") {
+        if (bodyStr.find("\"enabled\"") != std::string::npos) {
+            bool en = jsonGetBool(bodyStr, "enabled", ConfigStore::shared().isTailscaleEnabled());
+            ConfigStore::shared().setTailscaleEnabled(en);
+            TsBridgeSupervisor::shared().setEnabled(en);
+        }
+        std::string action = jsonGetString(bodyStr, "action");
+        if (action == "login") {
+            ConfigStore::shared().setTailscaleEnabled(true);
+            std::string authUrl, err;
+            if (!TsBridgeSupervisor::shared().triggerLogin(authUrl, err)) {
+                sendHttpJson(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"" + jsonEscape(err) + "\"}");
+                return;
+            }
+        } else if (action == "logout") {
+            std::string err;
+            if (!TsBridgeSupervisor::shared().triggerLogout(err)) {
+                sendHttpJson(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"" + jsonEscape(err) + "\"}");
+                return;
+            }
+        }
+        sendHttpJson(fd, 200, "OK", TsBridgeSupervisor::shared().statusJson());
+        return;
+    }
 
     if (method == "GET" && path == "/api/ping") {
         auto clip = ClipboardSyncManager::shared().snapshot();
@@ -1425,7 +1473,7 @@ void Desk2XRHttpServer::handleStreamSession(
     }
 
     bool isUsb = (clientIp == "127.0.0.1" || clientIp == "::1");
-    bool isTailscale = clientIp.rfind("100.", 0) == 0;
+    bool isTailscale = isTailscaleCgnatIp(clientIp);
     StreamAbrController abr(brReq, isUsb, isTailscale);
 
     std::mutex sendMu;
